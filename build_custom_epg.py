@@ -11,6 +11,7 @@ import concurrent.futures
 import csv
 import difflib
 import gzip
+import hashlib
 import json
 import io
 import os
@@ -22,7 +23,7 @@ import sys
 import unicodedata
 import urllib.request
 import xml.etree.ElementTree as ET
-from epg_schedule import ScheduleReview, read_schedules, feed_variant
+from epg_schedule import ScheduleReview, read_schedules, feed_variant, id_feed_variant
 from epg_identity import (feed_variant_risk, id_label_mismatch,
                           provider_id_collisions, reason_for_row)
 
@@ -453,11 +454,42 @@ def comparable_candidates(row,idx,preferred):
     """Exact metadata candidates only; keep explicit feed variants distinct."""
     candidates=available_guide_candidates(row,idx)
     if preferred and preferred not in candidates:candidates.append(preferred)
-    label_variant=feed_variant(row['ChannelName'])
-    base_variant=label_variant or (feed_variant(preferred[1]) if preferred else '')
-    return [c for c in candidates
-            if feed_variant(c[1])==base_variant
-            and (not label_variant or feed_variant(c[1])==label_variant)]
+    # Remove the country prefix before interpreting ET/PT as regional feed labels.
+    label=re.sub(r'^[A-Z]{2,5}\s*:\s*','',row['ChannelName'],flags=re.I)
+    label_variant=feed_variant(label)
+    base_variant=label_variant or (id_feed_variant(preferred[1]) if preferred else '')
+    rank={s:i for i,s in enumerate(country_sources(row))}
+    eid=(row.get('EPGChannelID') or '').strip().casefold()
+    candidates=[c for c in candidates if id_feed_variant(c[1])==base_variant]
+    return sorted(candidates,key=lambda c:(c[1].casefold()!=eid,rank.get(c[0],999),c))
+
+
+def may_retain_preferred(row,idx,preferred,reason,candidates):
+    """Retain a previously eligible strong identity, not a demonstrable wrong feed."""
+    if preferred not in candidates or reason not in ('EXACT_ID','EXACT_NAME','US_CALLSIGN'):
+        return False
+    # An exact ID that points elsewhere than the channel's exact name is suspect.
+    if reason=='EXACT_ID':
+        allowed=set(country_sources(row))
+        by_name={c for name in name_variants(row['ChannelName'])
+                 for c in idx[1].get(name,[]) if c[0] in allowed}
+        if by_name and preferred not in by_name:
+            return False
+    return True
+
+
+def add_review_choices(candidates,matched_sources,channel_names,review):
+    """Expose disputed source schedules as separate manual IDs, never mix listings."""
+    ids=[]
+    for source,cid in sorted(set(candidates)):
+        if not review.usable((source,cid)):continue
+        key=hashlib.sha256((source+'\0'+cid).encode()).hexdigest()[:20]
+        manual_id='manual.review.'+key
+        matched_sources[source][cid].add(manual_id)
+        label=f'{cid} — {source} (manual review)'
+        if label not in channel_names[manual_id]:channel_names[manual_id].append(label)
+        ids.append(manual_id)
+    return ids
 
 
 def family_key(label):
@@ -522,7 +554,7 @@ def add_comedy_choices(rows,cat,matched_sources,channel_names,review):
         for cid,names in entries:
             if not any(family_key(n)=='comedycentral' for n in names+[cid.rsplit('.',1)[0].replace('.',' ')]):continue
             if not review.usable((source,cid)):continue
-            label=('UK' if source in ('UK1','GB_ORG') else 'US')+' '+(feed_variant(cid) or 'UNSPECIFIED')
+            label=('UK' if source in ('UK1','GB_ORG') else 'US')+' '+(id_feed_variant(cid) or 'UNSPECIFIED')
             choices[label].append((source,cid))
     for label,candidates in sorted(choices.items()):
         source,cid=sorted(candidates,key=lambda x:(x[0] not in ('US2','UK1'),x))[0]
@@ -557,13 +589,14 @@ def main():
     print(f'Identity audit: {len(provider_collisions)} provider IDs shared by distinct labels (manual review required).')
     report=[]; matched_sources=defaultdict(lambda:defaultdict(set)); counts=Counter(); conflicts=defaultdict(set)
     plans,review,schedule_failures=schedule_preflight(rows,cat,idx,cache,time.time())
-    evidence_rows=[]
+    evidence_rows=[]; manual_review_plans=[]
     for row,(preferred,reason,candidates,diagnostic) in zip(rows,plans):
         matched=preferred
         comparisons=[];unavailable=[];confidence=0;verdict='NOT_AUTO_ASSIGNED'
         if preferred:
-            matched,verdict,confidence,comparisons,unavailable=review.resolve(preferred,candidates)
+            matched,verdict,confidence,comparisons,unavailable=review.resolve(preferred,candidates,retain_preferred=may_retain_preferred(row,idx,preferred,reason,candidates))
             if not matched:reason=verdict
+            elif verdict=='SCHEDULE_CONFLICT_RETAINED':reason=verdict
             elif matched!=preferred:reason='CURRENT_SCHEDULE_FALLBACK'
         # The remaining foreign/regional alternatives are diagnostic only.
         anchor=matched or (preferred if preferred and review.usable(preferred) else next((c for c in diagnostic if review.usable(c)),None))
@@ -582,6 +615,8 @@ def main():
                               'unavailable_candidates':[c for c in diagnostic if not review.usable(c)]})
         risk_flags=reason_for_row(row,provider_collisions)
         new['RiskFlags']=';'.join(risk_flags)
+        if verdict in ('SCHEDULE_CONFLICT','SCHEDULE_CONFLICT_RETAINED'):
+            manual_review_plans.append((new,[c for c in candidates if c!=matched]))
         candidates=available_guide_candidates(row,idx)
         new['CandidateSourceCount']=str(len({s for s,_ in candidates}))
         new['CandidateGuideCount']=str(len(candidates))
@@ -590,10 +625,12 @@ def main():
         new['MatchMethod']=reason
         new['GuideSource']=matched[0] if matched else ''
         new['SourceGuideID']=matched[1] if matched else ''
-        new['FinalEPGID']=output_id(row,matched) if matched else ''
+        new['FinalEPGID']=output_id(row,preferred or matched) if matched else ''
         new['TiviMateAction']=('Automatic ID match is possible' if row['EPGChannelID'] else 'May require Assign EPG in TiviMate') if matched else 'No verified schedule; manual review needed'
         if reason=='COMEDY_CENTRAL_FEED_UNVERIFIED':
             new['TiviMateAction']='One observed programme cannot determine US/UK feed; choose explicit manual guide after observing a sequence'
+        elif reason=='SCHEDULE_CONFLICT_RETAINED':
+            new['TiviMateAction']='Existing strong identity retained; source schedules disagree. Compare manual alternatives before changing assignment.'
         elif reason=='SCHEDULE_CONFLICT':
             new['TiviMateAction']='Candidate sources disagree or are shifted; no automatic assignment'
         elif reason=='NO_CURRENT_SOURCE':
@@ -619,7 +656,7 @@ def main():
         print(f'WARNING: {len(conflict_ids)} EPG IDs point to different sources; quarantined all conflicting mappings.')
     counts=Counter((r['Region'],r['MatchStatus']) for r in report)
     fields=list(rows[0])+['MatchStatus','MatchMethod','GuideSource','SourceGuideID','FinalEPGID','TiviMateAction',
-                          'RiskFlags','CandidateSourceCount','CandidateGuideCount','CandidateExamples','ScheduleEvidence','ScheduleConfidence','ComparedSchedules','UnavailableCandidates']
+                          'RiskFlags','CandidateSourceCount','CandidateGuideCount','CandidateExamples','ScheduleEvidence','ScheduleConfidence','ComparedSchedules','UnavailableCandidates','ManualReviewIDs']
     write_csv(outdir/'EPG_Match_Report.csv',report,fields)
     print('Match status by region:')
     for reg in ('USA','EUROPE','ARABIC'):
@@ -641,6 +678,8 @@ def main():
                 if alias and alias not in channel_names[key] and len(channel_names[key])<48:
                     channel_names[key].append(alias)
         active_cat={src:[(cid,names) for cid,names in entries if review.usable((src,cid))] for src,entries in cat.items()}
+        for row,candidates in manual_review_plans:
+            row['ManualReviewIDs']=' | '.join(add_review_choices(candidates,matched_sources,channel_names,review))
         tv_land_choices=add_tv_land_choices(rows,active_cat,matched_sources,channel_names)
         comedy_options=add_comedy_choices(rows,active_cat,matched_sources,channel_names,review)
         print(f'  TV LAND: generic auto-match disabled, {tv_land_choices} explicitly named verified-source choices for manual comparison')
@@ -667,12 +706,13 @@ def main():
     public_fields=['ChannelName','Region','CountryCode','EPGChannelID','MatchStatus','MatchMethod',
                    'GuideSource','SourceGuideID','FinalEPGID','AvailableProgrammes',
                    'RiskFlags','CandidateSourceCount','CandidateGuideCount','CandidateExamples','TiviMateAction',
-                   'ScheduleEvidence','ScheduleConfidence','ComparedSchedules','UnavailableCandidates']
+                   'ScheduleEvidence','ScheduleConfidence','ComparedSchedules','UnavailableCandidates','ManualReviewIDs']
     write_csv(outdir/'EPG_Public_Review.csv',report,public_fields)
     for evidence,row in zip(evidence_rows,report):
         evidence['final_id']=row['FinalEPGID']
         evidence['final_status']=row['MatchStatus']
         evidence['final_method']=row['MatchMethod']
+        evidence['manual_review_ids']=row.get('ManualReviewIDs','')
     (outdir/'EPG_Schedule_Evidence.json').write_text(json.dumps(evidence_rows,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
     status={'configured_sources':len(sources),'downloaded_indexes':len(cat),
             'source_index_sizes':{k:len(v) for k,v in sorted(cat.items())},
@@ -697,6 +737,7 @@ def main():
         f.write('Unavailable sources: '+', '.join(x[0] for x in errors+failed_sources)+'\n')
         f.write('IMPORTANT: Channels without an EPGChannelID may require manual Assign EPG in TiviMate.\n')
         f.write('Local TV affiliates differ by city. No unsupported schedule was invented.\n')
+    print('SCHEDULE VERDICTS:',json.dumps(status['schedule_verdicts'],sort_keys=True))
     print('DONE:',epg)
     print('IMPORTANT: a positive matching result is not equivalent to TiviMate auto-matching when the playlist ID is blank.')
     print('See EPG_Match_Report.csv and EPG_Summary.txt in the script folder')

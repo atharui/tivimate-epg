@@ -73,6 +73,15 @@ def prepare(records):
 def active(records,now):
     return any(a<=now<b for a,b,_ in records)
 
+def upcoming(records,now):
+    # A gap at the build's exact second is not a missing schedule.
+    return any(b>now and a<now+24*3600 for a,b,_ in records)
+
+def id_feed_variant(cid):
+    # XMLTV IDs often end in country/source suffixes: .pt is Portugal, not Pacific Time.
+    return feed_variant(re.sub(r'\.[a-z]{2}(?:_\w+|\d+)?$', '', cid or '', flags=re.I))
+
+
 def evidence_at(a,b,offset):
     i=j=overlap=agree=0
     titles=set(); transitions=0
@@ -117,13 +126,13 @@ class ScheduleReview:
     def __init__(self,schedules,now):
         self.schedules=schedules;self.now=now;self.pairs={}
     def usable(self,c):
-        return active(self.schedules.get(c,()),self.now)
+        return upcoming(self.schedules.get(c,()),self.now)
     def pair(self,a,b):
         key=(a,b)
         if key not in self.pairs:
             self.pairs[key]=compare(self.schedules[a],self.schedules[b])
         return self.pairs[key]
-    def resolve(self,preferred,candidates):
+    def resolve(self,preferred,candidates,*,retain_preferred=False):
         """Candidates must already denote the same explicit feed identity."""
         candidates=list(dict.fromkeys(candidates))
         available=[c for c in candidates if self.usable(c)]
@@ -139,7 +148,12 @@ class ScheduleReview:
             comparisons.append({'candidate':c,**result})
             if result['relation']=='AGREES':supported.add(source_family(c[0]))
             if result['relation'] in ('DISAGREES','SHIFTED_SEQUENCE'):conflict=True
-        if conflict:return None,'SCHEDULE_CONFLICT',20,comparisons,unavailable
+        if conflict:
+            # Disagreement between sources is not proof the established feed is wrong.
+            # Keep the existing strong identity only; do not select a disputed fallback.
+            if retain_preferred and chosen==preferred:
+                return chosen,'SCHEDULE_CONFLICT_RETAINED',35,comparisons,unavailable
+            return None,'SCHEDULE_CONFLICT',20,comparisons,unavailable
         independent=supported-{source_family(chosen[0])}
         confidence=80 if independent else 65 if supported else 45
         status='CORROBORATED' if independent else 'SAME_FAMILY_AGREEMENT' if supported else 'UNCONFIRMED_SINGLE_OR_SPARSE_SOURCE'

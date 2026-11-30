@@ -17,6 +17,24 @@ class PublicationTests(unittest.TestCase):
    r=pg.validate_and_publish(base/'clean.gz',p/'site',min_channels=1,min_programmes=1,min_recent_sample=0)
    self.assertEqual(r['actual_listed_channels'],1)
    self.assertEqual(r['coverage_by_region']['USA']['without_programmes'],1)
+ def test_public_counts_and_coverage_changes_follow_cleaned_xml(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d);base=p/'source';base.mkdir();(base/'previous').mkdir()
+   with gzip.open(base/'clean.gz','wb') as f:f.write(b'<tv><channel id="a"/><programme channel="a" start="20261112120000 +0000" stop="20261112130000 +0000"><title>A</title></programme></tv>')
+   columns=['Region','CountryCode','ChannelName','EPGChannelID','FinalEPGID','AvailableProgrammes','MatchStatus','ManualReviewIDs']
+   a=dict(Region='USA',CountryCode='US',ChannelName='A',EPGChannelID='a',FinalEPGID='a',AvailableProgrammes='99',MatchStatus='MATCHED',ManualReviewIDs='missing')
+   b=dict(a,ChannelName='B',EPGChannelID='b',FinalEPGID='b')
+   for path,records in ((base/'EPG_Public_Review.csv',[a,b]),(base/'previous'/'EPG_Public_Review.csv',[dict(a,AvailableProgrammes='0'),b])):
+    with path.open('w',encoding='utf-8',newline='') as f:
+     w=csv.DictWriter(f,fieldnames=columns);w.writeheader();w.writerows(records)
+   report=pg.validate_and_publish(base/'clean.gz',p/'site',min_channels=1,min_programmes=1,min_recent_sample=0)
+   self.assertEqual(report['coverage_changes'],dict(previous=1,current=1,restored_or_added=1,lost=1))
+   with (base/'EPG_Public_Review.csv').open(encoding='utf-8-sig') as f:rows=list(csv.DictReader(f))
+   self.assertEqual([r['AvailableProgrammes'] for r in rows],['1','0'])
+   self.assertEqual(rows[1]['MatchStatus'],'NO_CURRENT_PROGRAMMES')
+   self.assertEqual(rows[0]['ManualReviewIDs'],'')
+   with (base/'EPG_Coverage_Changes.csv').open(encoding='utf-8-sig') as f:changes=list(csv.DictReader(f))
+   self.assertEqual({r['Change'] for r in changes},{'RESTORED_OR_ADDED','LOST'})
  def test_orphan_programme_rejected(self):
   with tempfile.TemporaryDirectory() as d:
    p=Path(d)

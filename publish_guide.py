@@ -76,6 +76,43 @@ def validate_and_publish(source: Path, destination: Path, *, min_channels=1500,
         summary['actual_listed_channels']=sum(v['with_programmes'] for v in coverage.values())
         summary['target_channels']=sum(v['total'] for v in coverage.values())
         (destination/'coverage.json').write_text(json.dumps(coverage,ensure_ascii=False,indent=2),encoding='utf-8')
+    # Align the public review with the final, quality-checked XML rather than
+    # counting records that the cleaner removed. Record coverage changes.
+    public_report=source.parent/'EPG_Public_Review.csv'
+    previous_report=source.parent/'previous'/'EPG_Public_Review.csv'
+    if public_report.is_file():
+        with public_report.open('r',encoding='utf-8-sig',newline='') as fh:
+            reader=csv.DictReader(fh);fields=reader.fieldnames;review=list(reader)
+        for row in review:
+            n=counts.get(row.get('FinalEPGID',''),0)
+            row['AvailableProgrammes']=str(n)
+            if row.get('FinalEPGID') and not n:row['MatchStatus']='NO_CURRENT_PROGRAMMES'
+            if 'ManualReviewIDs' in row:
+                row['ManualReviewIDs']=' | '.join(i for i in row['ManualReviewIDs'].split(' | ') if counts.get(i,0))
+        with public_report.open('w',encoding='utf-8-sig',newline='') as fh:
+            writer=csv.DictWriter(fh,fieldnames=fields);writer.writeheader();writer.writerows(review)
+        previous=[]
+        if previous_report.is_file():
+            with previous_report.open('r',encoding='utf-8-sig',newline='') as fh:previous=list(csv.DictReader(fh))
+        def row_key(row):
+            return tuple(row.get(k,'') for k in ('Region','CountryCode','ChannelName','EPGChannelID'))
+        prior=Counter(row_key(r) for r in previous if int(r.get('AvailableProgrammes') or 0)>0)
+        current=Counter(row_key(r) for r in review if int(r.get('AvailableProgrammes') or 0)>0)
+        indexed={row_key(r):r for r in review}
+        changes=[]
+        if previous:
+            for keys,kind in ((current-prior,'RESTORED_OR_ADDED'),(prior-current,'LOST')):
+                for key,n in sorted(keys.items()):
+                    row=indexed.get(key,{})
+                    changes.append(dict(zip(('Region','CountryCode','ChannelName','EPGChannelID'),key),
+                                        Change=kind,Occurrences=n,MatchMethod=row.get('MatchMethod','REMOVED_FROM_INPUT'),
+                                        ScheduleEvidence=row.get('ScheduleEvidence',''),ManualReviewIDs=row.get('ManualReviewIDs','')))
+        with (source.parent/'EPG_Coverage_Changes.csv').open('w',encoding='utf-8-sig',newline='') as fh:
+            writer=csv.DictWriter(fh,fieldnames=['Region','CountryCode','ChannelName','EPGChannelID','Change','Occurrences','MatchMethod','ScheduleEvidence','ManualReviewIDs'])
+            writer.writeheader();writer.writerows(changes)
+        if previous:
+            summary['coverage_changes']={'previous':sum(prior.values()),'current':sum(current.values()),
+                                         'restored_or_added':sum((current-prior).values()),'lost':sum((prior-current).values())}
     quality=source.parent/'EPG_Quality_Report.json'
     if quality.is_file():
         obj=json.loads(quality.read_text(encoding='utf-8'))

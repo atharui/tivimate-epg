@@ -48,6 +48,12 @@ jobs:
           python-version: '3.12'
       - name: Test safe channel matching
         run: python -m unittest discover -p 'test_*.py'
+      - name: Download previous review for coverage comparison
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p generated/previous
+          gh release download epg-current --pattern EPG_Public_Review.csv --dir generated/previous || true
       - name: Build full regional programme guide
         run: python build_custom_epg.py --input channels.csv --outdir generated
       - name: Quarantine contradictory and invalid XMLTV programme records
@@ -63,9 +69,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp site/guide.xml.gz generated/guide.xml.gz
+          cp site/status.json generated/EPG_Published_Status.json
           if gh release view epg-current >/dev/null 2>&1; then
-            gh release upload epg-current generated/guide.xml.gz generated/EPG_Public_Review.csv generated/EPG_Source_Status.json generated/TVLAND_Actual_File_Audit.json generated/Comedy_Central_Audit.json generated/EPG_Schedule_Evidence.json generated/EPG_Quality_Report.json generated/EPG_Summary.txt --clobber
+            gh release upload epg-current generated/guide.xml.gz generated/EPG_Public_Review.csv generated/EPG_Source_Status.json generated/TVLAND_Actual_File_Audit.json generated/Comedy_Central_Audit.json generated/EPG_Schedule_Evidence.json generated/EPG_Quality_Report.json generated/EPG_Summary.txt generated/EPG_Published_Status.json generated/EPG_Coverage_Changes.csv --clobber
           else
-            gh release create epg-current generated/guide.xml.gz generated/EPG_Public_Review.csv generated/EPG_Source_Status.json generated/TVLAND_Actual_File_Audit.json generated/Comedy_Central_Audit.json generated/EPG_Schedule_Evidence.json generated/EPG_Quality_Report.json generated/EPG_Summary.txt --title "Live EPG XMLTV (auto-updated)" --notes "Generated XMLTV listings, refreshed automatically. No IPTV credentials."
+            gh release create epg-current generated/guide.xml.gz generated/EPG_Public_Review.csv generated/EPG_Source_Status.json generated/TVLAND_Actual_File_Audit.json generated/Comedy_Central_Audit.json generated/EPG_Schedule_Evidence.json generated/EPG_Quality_Report.json generated/EPG_Summary.txt generated/EPG_Published_Status.json generated/EPG_Coverage_Changes.csv --title "Live EPG XMLTV (auto-updated)" --notes "Generated XMLTV listings, refreshed automatically. No IPTV credentials."
           fi
 

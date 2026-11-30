@@ -2,7 +2,7 @@ import gzip
 import tempfile
 import unittest
 from pathlib import Path
-from epg_schedule import compare, prepare, ScheduleReview, read_schedules, feed_variant
+from epg_schedule import compare, prepare, ScheduleReview, read_schedules, feed_variant, id_feed_variant
 import build_custom_epg as builder
 
 def schedule(offset=0, titles=None):
@@ -35,6 +35,47 @@ class ScheduleChecks(unittest.TestCase):
         r=ScheduleReview({a:schedule(),b:schedule(titles=['A','B','C','D','E','F'])},3600)
         self.assertEqual(r.resolve(a,[a,b])[1],'SCHEDULE_CONFLICT')
         self.assertIsNone(r.resolve(a,[a,b])[0])
+    def test_disagreement_does_not_erase_established_identity(self):
+        a,b=('US2','one'),('US_ORG','two')
+        r=ScheduleReview({a:schedule(),b:schedule(titles=['A','B','C','D','E','F'])},3600)
+        chosen,status,score,comparisons,_=r.resolve(a,[a,b],retain_preferred=True)
+        self.assertEqual(chosen,a)
+        self.assertEqual(status,'SCHEDULE_CONFLICT_RETAINED')
+        self.assertEqual(score,35)
+        self.assertEqual(comparisons[0]['relation'],'DISAGREES')
+    def test_no_disputed_fallback_when_preferred_missing(self):
+        a,b,c=('US2','one'),('US_ORG','two'),('US_LOCALS1','three')
+        r=ScheduleReview({b:schedule(),c:schedule(titles=['A','B','C','D','E','F'])},3600)
+        self.assertIsNone(r.resolve(a,[a,b,c],retain_preferred=True)[0])
+    def test_future_programmes_survive_gap(self):
+        a=('US2','one')
+        r=ScheduleReview({a:((7200,10800,'next'),)},3600)
+        self.assertTrue(r.usable(a))
+        self.assertEqual(r.resolve(a,[a])[0],a)
+        self.assertFalse(ScheduleReview({a:((0,1800,'old'),)},3600).usable(a))
+    def test_portugal_is_not_pacific(self):
+        self.assertEqual(id_feed_variant('RTP1.pt'),'')
+        self.assertEqual(id_feed_variant('TV.Land.Pacific.us2'),'WEST')
+        row={'Region':'EUROPE','CountryCode':'PT','ChannelName':'PT: RTP 1','EPGChannelID':'RTP1.pt'}
+        idx=builder.index_by_name({'PT1':[('RTP1.pt',['RTP 1'])]})
+        preferred,reason=builder.safe_match(row,idx)
+        self.assertIn(preferred,builder.comparable_candidates(row,idx,preferred))
+    def test_conflicting_id_and_name_not_retained(self):
+        row={'Region':'USA','CountryCode':'US','ChannelName':'USA: CNN','EPGChannelID':'ABC.us'}
+        idx=builder.index_by_name({'US2':[('ABC.us',['ABC']),('CNN.us',['CNN'])]})
+        preferred,reason=builder.safe_match(row,idx)
+        self.assertEqual(reason,'EXACT_ID')
+        self.assertFalse(builder.may_retain_preferred(row,idx,preferred,reason,builder.comparable_candidates(row,idx,preferred)))
+    def test_manual_choices_are_separate_and_deduplicated(self):
+        from collections import defaultdict
+        a,b=('US2','one'),('US_ORG','two')
+        r=ScheduleReview({a:schedule(),b:schedule()},3600)
+        sources=defaultdict(lambda:defaultdict(set));names=defaultdict(list)
+        ids=builder.add_review_choices([a,b,a],sources,names,r)
+        self.assertEqual(len(ids),2)
+        self.assertEqual(len(set(ids)),2)
+        self.assertTrue(all(i.startswith('manual.review.') for i in ids))
+        self.assertEqual(len(names),2)
     def test_family_not_independent(self):
         a,b,c=('US2','one'),('US_LOCALS1','two'),('US_ORG','three')
         r=ScheduleReview({x:schedule() for x in (a,b,c)},3600)
