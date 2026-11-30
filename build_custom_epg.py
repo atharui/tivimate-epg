@@ -22,6 +22,7 @@ import sys
 import unicodedata
 import urllib.request
 import xml.etree.ElementTree as ET
+from epg_schedule import ScheduleReview, read_schedules, feed_variant
 from epg_identity import (feed_variant_risk, id_label_mismatch,
                           provider_id_collisions, reason_for_row)
 
@@ -84,6 +85,7 @@ def normalize(s):
     s=re.sub(r'\b(?:US|UK|DE|FR|ES|IT|AR|TR|NL|BE|RO|PL|AT|SE|NO|DK|RU|SA|HD|FHD|UHD|4K|8K|1080P|720P|HEVC|H265|H264|50FPS|60FPS)\s*[:|]\s*',' ',s,flags=re.I)
     s=re.sub(r'\s*(?:◉|⚽|♦|♬|\[MULTI AUDIO\])\s*',' ',s,flags=re.I)
     s=s.replace('&',' and ')
+    s=re.sub(r'\+\s*(\d+)\b',r' plus \1 ',s)
     s=re.sub(r'(?i)\b(?:4K|8K|2160P|1080P|720P|50FPS|60FPS)\b',' ',s)
     s=re.sub(r'(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])',' ',s)
     s=re.sub(r'[^\w\u0600-\u06ff]+',' ',s.lower())
@@ -198,7 +200,15 @@ def index_one(source,cache):
         contents=file.read_text(encoding='utf-8-sig',errors='replace')
         ids=[line.strip() for line in contents.splitlines() if line.strip() and not line.startswith('--') and not re.fullmatch(r'\d{10,14}',line.strip())]
         return source,[(x,[epg_id_as_name(x)]) for x in ids],None
-    except Exception as ex:return source,[],str(ex)
+    except Exception as ex:
+        # A failed text index does not necessarily mean the programme feed is down.
+        if source not in SPECIAL_URLS:
+            try:
+                xmlfile=fetch_binary(BASE+'epg_ripper_'+source+'.xml.gz',cache/(source+'.xml.gz'))
+                entries=read_xml_index(xmlfile)
+                if entries:return source,entries,None
+            except Exception:pass
+        return source,[],str(ex)
 
 def country_sources(row):
     region=row['Region'];code=row['CountryCode']
@@ -358,10 +368,13 @@ def add_tv_land_choices(rows,catalog,matched_sources,channel_names):
                 choices.append((source,entry_id,'TV Land — EASTERN ('+source+' source)'))
             elif re.search(r'west|pacific',entry_id,re.I):
                 choices.append((source,entry_id,'TV Land — PACIFIC ('+source+' source)'))
-    count=0
+    count=0;seen_feeds=set()
     for source,entry_id,label in choices:
         if not any(x==entry_id for x,_ in catalog.get(source,[])):
             continue
+        feed='PACIFIC' if 'PACIFIC' in label else 'EASTERN'
+        if feed in seen_feeds:continue
+        seen_feeds.add(feed)
         matched_sources[source][entry_id].add(entry_id)
         if label not in channel_names[entry_id]:
             channel_names[entry_id].append(label)
@@ -370,21 +383,10 @@ def add_tv_land_choices(rows,catalog,matched_sources,channel_names):
 
 
 def safe_match(row, idx):
-    """Only auto-map a guide when source/feed identity can be justified.
-
-    The single provider-labelled USA Comedy Central stream was observed live
-    showing Friends on 2026-11-12 19:27 UTC. Official US Comedy Central was
-    showing Seinfeld while UK Comedy Central showed Friends at that instant.
-    Reconcile this ONE stream with the UK source, never the entire region.
-    """
+    """Do not infer a broadcast country from a single observed title."""
     if (row.get('Region')=='USA' and
-        row.get('EPGChannelID','').strip().lower()=='comedycentral.us' and
         normalize(row.get('ChannelName',''))=='comedy central'):
-        uk_ids=[(source,source_id) for source,source_id in idx[0].get('comedycentral.uk',[])
-                if source=='UK1' and source_id.lower()=='comedycentral.uk']
-        if uk_ids:
-            return uk_ids[0],'OBSERVED_UK_COMEDY_CENTRAL_FEED'
-        return None,'UK_COMEDY_CENTRAL_SOURCE_UNAVAILABLE'
+        return None,'COMEDY_CENTRAL_FEED_UNVERIFIED'
     risk=feed_variant_risk(row)
     if risk:return None,risk
     if id_label_mismatch(row) or provider_id_mismatch(row):
@@ -447,6 +449,89 @@ def add_nfl_fox_local_station_options(catalog, matched_sources, channel_names):
     return added
 
 
+def comparable_candidates(row,idx,preferred):
+    """Exact metadata candidates only; keep explicit feed variants distinct."""
+    candidates=available_guide_candidates(row,idx)
+    if preferred and preferred not in candidates:candidates.append(preferred)
+    label_variant=feed_variant(row['ChannelName'])
+    base_variant=label_variant or (feed_variant(preferred[1]) if preferred else '')
+    return [c for c in candidates
+            if feed_variant(c[1])==base_variant
+            and (not label_variant or feed_variant(c[1])==label_variant)]
+
+
+def family_key(label):
+    """Diagnostic grouping, never an automatic identity rule."""
+    n=normalize(label)
+    n=re.sub(r'\b(?:eastern|western|pacific|east|west|et|pt|plus \d+)\b','',n).strip()
+    return re.sub(r'\s+','',n)
+
+
+def variant_candidates(row,idx):
+    base=family_key(row['ChannelName'])
+    if not base:return []
+    # Global exact name/explicit variant lookup; foreign feeds are audit-only.
+    return idx.get(base,[])
+
+
+def download_schedule_source(source,wanted,cache,now):
+    try:
+        url=SPECIAL_URLS.get(source,BASE+'epg_ripper_'+source+'.xml.gz')
+        file=fetch_binary(url,cache/(source+'.xml.gz'))
+        schedules=read_schedules(file,wanted,now)
+        return source,schedules,None
+    except Exception as ex:
+        return source,{},str(ex)
+
+
+def schedule_preflight(rows,cat,idx,cache,now):
+    groups=defaultdict(set);wanted=defaultdict(set);plans=[]
+    for source,entries in cat.items():
+        for cid,names in entries:
+            for name in names+[cid.rsplit('.',1)[0].replace('.',' ')]:
+                key=family_key(name)
+                if key:groups[key].add((source,cid))
+    for row in rows:
+        preferred,reason=safe_match(row,idx)
+        candidates=comparable_candidates(row,idx,preferred)
+        diagnostic=sorted(set(variant_candidates(row,groups))|set(candidates))
+        plans.append((preferred,reason,candidates,diagnostic))
+        for source,cid in diagnostic:wanted[source].add(cid)
+    # Manual TV Land, Comedy Central and local NFL options must have active listings too.
+    for source,entries in cat.items():
+        for cid,names in entries:
+            if re.search(r'tv[. _-]*land|comedy[. _-]*central|^(KTXL|WBFF|WTTG)-DT',cid,re.I):
+                wanted[source].add(cid)
+    schedules={};failures=[]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futures=[pool.submit(download_schedule_source,s,ids,cache,now) for s,ids in wanted.items()]
+        for future in concurrent.futures.as_completed(futures):
+            source,records,err=future.result()
+            if err:failures.append((source,err));print('  SCHEDULE UNAVAILABLE',source,err[:100])
+            else:
+                schedules.update({(source,cid):v for cid,v in records.items()})
+                print('  SCHEDULE INDEX',source,len(records))
+    return plans,ScheduleReview(schedules,now),failures
+
+
+def add_comedy_choices(rows,cat,matched_sources,channel_names,review):
+    if not any(r['Region']=='USA' and normalize(r['ChannelName'])=='comedy central' for r in rows):return 0
+    choices=defaultdict(list)
+    for source,entries in cat.items():
+        if source not in ('US2','US_ORG','UK1','GB_ORG'):continue
+        for cid,names in entries:
+            if not any(family_key(n)=='comedycentral' for n in names+[cid.rsplit('.',1)[0].replace('.',' ')]):continue
+            if not review.usable((source,cid)):continue
+            label=('UK' if source in ('UK1','GB_ORG') else 'US')+' '+(feed_variant(cid) or 'UNSPECIFIED')
+            choices[label].append((source,cid))
+    for label,candidates in sorted(choices.items()):
+        source,cid=sorted(candidates,key=lambda x:(x[0] not in ('US2','UK1'),x))[0]
+        manual_id='manual.comedycentral.'+label.lower().replace(' ','_')
+        matched_sources[source][cid].add(manual_id)
+        channel_names[manual_id].append('Comedy Central — '+label+' (manual verification)')
+    return len(choices)
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--input',default='Channels_US_Europe_Arabic.csv')
@@ -457,7 +542,7 @@ def main():
     outdir=Path(args.outdir) if Path(args.outdir).is_absolute() else parent/args.outdir
     outdir.mkdir(parents=True,exist_ok=True);cache=outdir/'_source_cache';cache.mkdir(exist_ok=True)
     with open(inpath,encoding='utf-8-sig',newline='') as f:rows=list(csv.DictReader(f))
-    sources=sorted({s for row in rows for s in country_sources(row)})
+    sources=sorted({s for row in rows for s in country_sources(row)} | ({'UK1','GB_ORG'} if any(r['Region']=='USA' and normalize(r['ChannelName'])=='comedy central' for r in rows) else set()))
     print(f'Input: {len(rows):,} channels | {len(sources)} public source feeds')
     print('Fetching channel indexes (does NOT contact your IPTV subscription)...')
     cat={};errors=[]
@@ -471,9 +556,30 @@ def main():
     provider_collisions=provider_id_collisions(rows)
     print(f'Identity audit: {len(provider_collisions)} provider IDs shared by distinct labels (manual review required).')
     report=[]; matched_sources=defaultdict(lambda:defaultdict(set)); counts=Counter(); conflicts=defaultdict(set)
-    for row in rows:
-        matched,reason=safe_match(row,idx)
+    plans,review,schedule_failures=schedule_preflight(rows,cat,idx,cache,time.time())
+    evidence_rows=[]
+    for row,(preferred,reason,candidates,diagnostic) in zip(rows,plans):
+        matched=preferred
+        comparisons=[];unavailable=[];confidence=0;verdict='NOT_AUTO_ASSIGNED'
+        if preferred:
+            matched,verdict,confidence,comparisons,unavailable=review.resolve(preferred,candidates)
+            if not matched:reason=verdict
+            elif matched!=preferred:reason='CURRENT_SCHEDULE_FALLBACK'
+        # The remaining foreign/regional alternatives are diagnostic only.
+        anchor=matched or (preferred if preferred and review.usable(preferred) else next((c for c in diagnostic if review.usable(c)),None))
+        other=[]
+        if anchor:
+            for candidate in diagnostic:
+                if candidate!=anchor and (not preferred or candidate not in candidates) and review.usable(candidate):
+                    other.append({'candidate':candidate,**review.pair(anchor,candidate)})
         new=dict(row)
+        new.update(ScheduleEvidence=verdict,ScheduleConfidence=str(confidence),
+                   ComparedSchedules=str(len(comparisons)+len(other)),
+                   UnavailableCandidates=' | '.join(f'{x}:{y}' for x,y in diagnostic if not review.usable((x,y))))
+        evidence_rows.append({'channel':row['ChannelName'],'region':row['Region'],
+                              'anchor':anchor,'selected':matched,'verdict':verdict,'confidence':confidence,
+                              'same_feed_comparisons':comparisons,'diagnostic_variants':other,
+                              'unavailable_candidates':[c for c in diagnostic if not review.usable(c)]})
         risk_flags=reason_for_row(row,provider_collisions)
         new['RiskFlags']=';'.join(risk_flags)
         candidates=available_guide_candidates(row,idx)
@@ -486,10 +592,12 @@ def main():
         new['SourceGuideID']=matched[1] if matched else ''
         new['FinalEPGID']=output_id(row,matched) if matched else ''
         new['TiviMateAction']=('Automatic ID match is possible' if row['EPGChannelID'] else 'May require Assign EPG in TiviMate') if matched else 'No verified schedule; manual review needed'
-        if reason=='OBSERVED_UK_COMEDY_CENTRAL_FEED':
-            new['TiviMateAction']='Provider labelled this stream USA but it matched UK Comedy Central broadcast (Friends vs US Seinfeld) on 2026-11-12; UK1 guide assigned under existing comedycentral.us ID. Review if provider changes feed.'
-        elif reason=='UK_COMEDY_CENTRAL_SOURCE_UNAVAILABLE':
-            new['TiviMateAction']='UK guide not available; do not substitute known-mismatched US guide; review manually'
+        if reason=='COMEDY_CENTRAL_FEED_UNVERIFIED':
+            new['TiviMateAction']='One observed programme cannot determine US/UK feed; choose explicit manual guide after observing a sequence'
+        elif reason=='SCHEDULE_CONFLICT':
+            new['TiviMateAction']='Candidate sources disagree or are shifted; no automatic assignment'
+        elif reason=='NO_CURRENT_SOURCE':
+            new['TiviMateAction']='No current usable listing in comparable sources'
         elif reason=='PROVIDER_ID_WRONG_STATION':
             new['TiviMateAction']='Provider EPG ID contradicts channel identity; ask provider to correct tvg-id or manually Assign EPG'
         elif reason in ('NFL_TEAM_EVENT_FEED','EVENT_SCHEDULE_UNVERIFIED'):
@@ -511,13 +619,13 @@ def main():
         print(f'WARNING: {len(conflict_ids)} EPG IDs point to different sources; quarantined all conflicting mappings.')
     counts=Counter((r['Region'],r['MatchStatus']) for r in report)
     fields=list(rows[0])+['MatchStatus','MatchMethod','GuideSource','SourceGuideID','FinalEPGID','TiviMateAction',
-                          'RiskFlags','CandidateSourceCount','CandidateGuideCount','CandidateExamples']
+                          'RiskFlags','CandidateSourceCount','CandidateGuideCount','CandidateExamples','ScheduleEvidence','ScheduleConfidence','ComparedSchedules','UnavailableCandidates']
     write_csv(outdir/'EPG_Match_Report.csv',report,fields)
     print('Match status by region:')
     for reg in ('USA','EUROPE','ARABIC'):
         print(f'  {reg}: matched={counts[(reg,"MATCHED")]:,}, unmatched={counts[(reg,"UNMATCHED")]:,}')
     # Only real programme data is written. No synthetic/fake events.
-    epg=outdir/'Custom_EPG.xml.gz';programme_counts=Counter();failed_sources=[]
+    epg=outdir/'Custom_EPG.xml.gz';programme_counts=Counter();failed_sources=list(schedule_failures)
     with gzip.open(epg,'wb',compresslevel=6) as out:
         out.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<tv generator-info-name="Personal guide-merge v2">\n')
         # Distinct streams (SD/HD/4K) can share one verified schedule. Retain all
@@ -532,9 +640,11 @@ def main():
             for alias in aliases:
                 if alias and alias not in channel_names[key] and len(channel_names[key])<48:
                     channel_names[key].append(alias)
-        tv_land_choices=add_tv_land_choices(rows,cat,matched_sources,channel_names)
+        active_cat={src:[(cid,names) for cid,names in entries if review.usable((src,cid))] for src,entries in cat.items()}
+        tv_land_choices=add_tv_land_choices(rows,active_cat,matched_sources,channel_names)
+        comedy_options=add_comedy_choices(rows,active_cat,matched_sources,channel_names,review)
         print(f'  TV LAND: generic auto-match disabled, {tv_land_choices} explicitly named verified-source choices for manual comparison')
-        nfl_options=add_nfl_fox_local_station_options(cat,matched_sources,channel_names)
+        nfl_options=add_nfl_fox_local_station_options(active_cat,matched_sources,channel_names)
         print(f'  NFL FOX: quarantined unverified Rams/Redskins team stream EPG; {nfl_options} separate full-station guides offered for manual verification')
         for id_,names in channel_names.items():
             elem=ET.Element('channel',id=id_)
@@ -543,8 +653,7 @@ def main():
         for src,groups in matched_sources.items():
             if not any(groups.values()):continue
             try:
-                if src in SPECIAL_URLS:srcfile=cache/(src+'.xml.gz')
-                else:srcfile=fetch_binary(BASE+'epg_ripper_'+src+'.xml.gz',cache/(src+'.xml.gz'))
+                srcfile=cache/(src+'.xml.gz')
                 n=merge_guide(srcfile,groups,out,programme_counts)
                 print(f'  PROGRAMMES {src}: {n:,}')
             except Exception as ex:
@@ -557,8 +666,14 @@ def main():
     # Public report contains guide metadata only, never IPTV provider stream IDs.
     public_fields=['ChannelName','Region','CountryCode','EPGChannelID','MatchStatus','MatchMethod',
                    'GuideSource','SourceGuideID','FinalEPGID','AvailableProgrammes',
-                   'RiskFlags','CandidateSourceCount','CandidateGuideCount','CandidateExamples','TiviMateAction']
+                   'RiskFlags','CandidateSourceCount','CandidateGuideCount','CandidateExamples','TiviMateAction',
+                   'ScheduleEvidence','ScheduleConfidence','ComparedSchedules','UnavailableCandidates']
     write_csv(outdir/'EPG_Public_Review.csv',report,public_fields)
+    for evidence,row in zip(evidence_rows,report):
+        evidence['final_id']=row['FinalEPGID']
+        evidence['final_status']=row['MatchStatus']
+        evidence['final_method']=row['MatchMethod']
+    (outdir/'EPG_Schedule_Evidence.json').write_text(json.dumps(evidence_rows,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
     status={'configured_sources':len(sources),'downloaded_indexes':len(cat),
             'source_index_sizes':{k:len(v) for k,v in sorted(cat.items())},
             'failed_index_sources':[s for s,_ in errors],
@@ -566,6 +681,9 @@ def main():
             'provider_id_collision_groups':len(provider_collisions),
             'risk_flags':dict(Counter(flag for r in report for flag in r.get('RiskFlags','').split(';') if flag)),
             'manual_tv_land_variants':tv_land_choices,
+            'manual_comedy_central_variants':comedy_options,
+            'schedule_verdicts':dict(Counter(r['ScheduleEvidence'] for r in report)),
+            'schedule_pairs_compared':len(review.pairs),
             'note':'Source availability and metadata consistency are NOT independent verification of live-stream programmes.'}
     (outdir/'EPG_Source_Status.json').write_text(json.dumps(status,ensure_ascii=False,indent=2),encoding='utf-8')
     with open(outdir/'EPG_Summary.txt','w',encoding='utf-8') as f:

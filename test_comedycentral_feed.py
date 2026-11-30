@@ -1,4 +1,4 @@
-"""A user-observed Comedy Central UK feed must not inherit the US listing."""
+"""A single user-observed title cannot establish a Comedy Central feed."""
 import unittest
 import build_custom_epg as g
 
@@ -10,11 +10,10 @@ class ComedyCentralUKFeedTests(unittest.TestCase):
             'US2':[('Comedy.Central.HD.us2',['Comedy Central HD'])],
             'UK1':[('ComedyCentral.uk',['Comedy Central'])]})
 
-    def test_observed_uk_feed_uses_uk_schedule_under_original_provider_id(self):
+    def test_single_observation_does_not_force_uk_feed(self):
         match,reason=g.safe_match(self.us,self.idx)
-        self.assertEqual(match,('UK1','ComedyCentral.uk'))
-        self.assertEqual(reason,'OBSERVED_UK_COMEDY_CENTRAL_FEED')
-        self.assertEqual(g.output_id(self.us,match),'comedycentral.us')
+        self.assertIsNone(match)
+        self.assertEqual(reason,'COMEDY_CENTRAL_FEED_UNVERIFIED')
 
     def test_does_not_rewrite_a_real_uk_entry(self):
         row={'Region':'EUROPE','CountryCode':'UK','ChannelName':'UK: COMEDY CENTRAL','EPGChannelID':'comedycentral.uk'}
@@ -26,7 +25,7 @@ class ComedyCentralUKFeedTests(unittest.TestCase):
         idx=g.index_by_name({'US2':[('Comedy.Central.HD.us2',['Comedy Central HD'])]})
         match,reason=g.safe_match(self.us,idx)
         self.assertIsNone(match)
-        self.assertEqual(reason,'UK_COMEDY_CENTRAL_SOURCE_UNAVAILABLE')
+        self.assertEqual(reason,'COMEDY_CENTRAL_FEED_UNVERIFIED')
 
     def test_other_usa_channels_not_overridden(self):
         row=dict(self.us,ChannelName='USA: COMEDY CENTRAL EXTRA')
@@ -34,3 +33,4 @@ class ComedyCentralUKFeedTests(unittest.TestCase):
         self.assertNotEqual(reason,'OBSERVED_UK_COMEDY_CENTRAL_FEED')
 
 if __name__=='__main__':unittest.main()
+

@@ -10,12 +10,15 @@ The guide is released via **GitHub Releases**, not GitHub Pages. GitHub Actions 
 ## Reliability and correctness
 
 1. The Python builder gathers programme data from external sources and matches channels by ID, bilingual display-name and US affiliate callsign.
-2. Known provider-ID mistakes are refused. If a single EPG ID points to **different source schedules**, all conflicting mappings are quarantined rather than arbitrarily selecting the first.
-3. `epg_quality.py` checks the XMLTV data, removes duplicate events and invalid durations, and quarantines **contradictory titles occupying the same time slot**. Expired listings beyond the useful window are removed.
-4. `publish_guide.py` validates the **sanitized** XMLTV, checks current/future listings, and calculates coverage from the programme records actually included.
-5. The Release asset `guide.xml.gz` is updated only after all tests and quality gates pass. Follow the workflow status at [Actions](https://github.com/atharui/tivimate-epg/actions).
+2. The schedule engine loads current listings for candidate feeds, compares title sequences and UTC offsets up to ±24 hours, identifies disagreements and checks alternate sources before publication. Explicit regional variants are diagnostic only, not interchangeable. The evidence score measures agreement among guide sources, not live-stream identity. Sources from the same distributor are not counted as independent evidence. Missing or stale listings are excluded.
+3. Known provider-ID mistakes are refused. If a single EPG ID points to **different source schedules**, all conflicting mappings are quarantined rather than arbitrarily selecting the first.
+4. `epg_quality.py` checks the XMLTV data, removes duplicate events and invalid durations, and quarantines **contradictory titles occupying the same time slot**. Expired listings beyond the useful window are removed.
+5. `publish_guide.py` validates the **sanitized** XMLTV, checks current/future listings, and calculates coverage from the programme records actually included.
+6. The Release asset `guide.xml.gz` is updated only after all tests and quality gates pass. Follow the workflow status at [Actions](https://github.com/atharui/tivimate-epg/actions).
 
 **Important limitations:** A validated XMLTV file still cannot prove a broadcast's real schedule matches the channel. Some source schedules may be wrong without containing invalid times or contradictory records. Channels with missing or incorrect playlist `tvg-id` may require using **Assign EPG** in TiviMate or corrections by the IPTV provider. Never invent programmes simply to raise the coverage percentage.
+
+The release includes `EPG_Schedule_Evidence.json` with per-channel comparisons, UTC offset estimates, overlap and title agreement, and `EPG_Public_Review.csv` with the confidence and verdict. Scores are 80 (agreement across distributor families), 65 (same-family agreement), 45 (single/sparse source), 20 (conflict, not assigned), or 0 (not assigned). Offset estimates are not automatically applied. USA Comedy Central is offered as explicit manual regional choices rather than automatically forced to UK on one past observation. TV Land offers at most one listing per distinct east/west feed.
 
 ### Known provider-side mistakes
 
@@ -32,3 +35,4 @@ The public `channels.csv` contains channel names and guide identifiers but **no 
 - [Latest Release](https://github.com/atharui/tivimate-epg/releases/tag/epg-current)
 
 If GitHub's workflow fails, investigate the test, source-download, quality-check, or release step before triggering another run. Do not clear your working TiviMate guide until a replacement has been verified.
+
