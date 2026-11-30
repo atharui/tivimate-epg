@@ -27,6 +27,30 @@ class ChannelMatchingTests(unittest.TestCase):
         match,kind=guide.pick_match(row,guide.index_by_name(ids))
         self.assertEqual(match,('US_LOCALS1','KABC.us'))
 
+    def test_new_xmltv_sources_scoped_to_country(self):
+        self.assertIn('ARABIC_IIMNM',guide.country_sources({'Region':'ARABIC','CountryCode':'AE'}))
+        self.assertIn('DE_PW',guide.country_sources({'Region':'EUROPE','CountryCode':'DE'}))
+        self.assertNotIn('DE_PW',guide.country_sources({'Region':'USA','CountryCode':'US'}))
+    def test_strict_format_aliases(self):
+        self.assertIn('rtlnitro',guide.expanded_name_keys('VIP DE : RTL NITRO HD'))
+        self.assertIn('alkass 1',guide.expanded_name_keys('Al Kass One HD'))
+        self.assertIn('alkass 1',guide.expanded_name_keys('ALKASS 1 4K ◉ الكأس 1'))
+        self.assertNotEqual(guide.expanded_name_keys('MBC+ Drama'),guide.expanded_name_keys('MBC Drama'))
+        self.assertNotEqual(guide.expanded_name_keys('Channel 1'),guide.expanded_name_keys('Channel +1'))
+    def test_quality_only_provider_id_alias(self):
+        row={'Region':'ARABIC','CountryCode':'AE','ChannelName':'AR: BEIN SPORTS 1 HD','EPGChannelID':'beINSports1.qa'}
+        cat={'ARABIC_IIMNM':[('beINSports1.qa@SD',['beIN Sports 1']),('beINSports2.qa@SD',['beIN Sports 2'])]}
+        expanded=guide.expanded_catalog_index(cat)
+        self.assertEqual(guide.select_expanded_match(row,expanded,guide.index_by_name(cat)),('ARABIC_IIMNM','beINSports1.qa@SD'))
+        self.assertNotEqual(guide.epg_id_as_name('AlJazeera.qa@Arabic'),guide.epg_id_as_name('AlJazeera.qa@English'))
+    def test_vip_alias_recovers_exact_channel(self):
+        row={'Region':'EUROPE','CountryCode':'DE','ChannelName':'VIP DE : RTL NITRO HD','EPGChannelID':''}
+        cat={'DE1':[('RTLNitro.de',['RTL Nitro']),('RTLplus.de',['RTL Plus'])]}
+        self.assertEqual(guide.select_expanded_match(row,guide.expanded_catalog_index(cat),guide.index_by_name(cat)),('DE1','RTLNitro.de'))
+    def test_platform_prefix_not_auto_guess(self):
+        row={'Region':'EUROPE','CountryCode':'DE','ChannelName':'JOYN DE: TLC','EPGChannelID':''}
+        cat={'DE1':[('TLC.de',['TLC'])]}
+        self.assertIsNone(guide.select_expanded_match(row,guide.expanded_catalog_index(cat),guide.index_by_name(cat)))
     def test_no_sports_fake_schedule(self):
         row={'Region':'USA','CountryCode':'US','EPGChannelID':'','ChannelName':'US: PPV EVENT 48'}
         match,_=guide.pick_match(row,guide.index_by_name({'US2':[('ESPN.us',['ESPN'])]}))

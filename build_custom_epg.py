@@ -73,6 +73,16 @@ SPECIAL_URLS={'RU_ORG':'https://iptv-epg.org/files/epg-ru.xml.gz',
 EXTRA_EU={'AL':'AL_ORG','AT':'AT_ORG','BE':'BE_ORG','NL':'NL_ORG','PL':'PL_ORG',
           'RO':'RO_ORG','SE':'SE_ORG','TR':'TR_ORG','UA':'UA_ORG',
           'PT':'PT_ORG','GR':'GR_ORG','BA':'BA_ORG','SR':'RS_ORG'}
+# Supplemental public XMLTV feeds. Only use them after checking current records.
+NEW_EU={'CH':['CH_ORG'],'DK':['DK_ORG'],'FI':['FI_ORG'],'HU':['HU_ORG'],
+        'NO':['NO_ORG'],'CR':['HR_ORG'],'MK':['MK_ORG'],
+        'DE':['DE_PW'],'FR':['FR_PW'],'UK':['GB_PW'],'RU':['RU_PW']}
+for code in ('CH','DK','FI','HU','NO','HR','MK'):
+    SPECIAL_URLS[code+'_ORG']='https://iptv-epg.org/files/epg-'+code.lower()+'.xml.gz'
+for code in ('DE','FR','GB','RU','US'):
+    SPECIAL_URLS[code+'_PW']='https://epg.pw/xmltv/epg_'+code+'.xml.gz'
+SPECIAL_URLS['ARABIC_IIMNM']='https://raw.githubusercontent.com/iimnm/arabic-epg/output/guide.xml.gz'
+NEW_SOURCES={s for values in NEW_EU.values() for s in values}|{'US_PW','ARABIC_IIMNM'}
 HTTP_HEADERS={'User-Agent':'Mozilla/5.0 (compatible; LocalTVGuideBuilder/2.0)', 'Accept':'*/*'}
 REMOVE_TOKENS={'hd','fhd','uhd','4k','8k','sd','hevc','h265','h264','3840','1080','720','50fps','60fps',
                'iptv','live','tv','channel','stream','en','vip','ultra','raw'}
@@ -97,8 +107,11 @@ def normalize(s):
 
 def epg_id_as_name(s):
     # Most EPGShare IDs encode a human-readable display name, before the country suffix.
-    s=s.rsplit('.',1)[0].replace('.', ' ')
-    return normalize(s)
+    stem,sep,variant=s.partition('@')
+    name=stem.rsplit('.',1)[0].replace('.', ' ')
+    if sep and not re.fullmatch(r'(?:SD|HD|FHD|UHD|4K)',variant,re.I):
+        name+=' '+variant
+    return normalize(name)
 
 def name_variants(s):
     """Use independently visible Latin and Arabic channel names, never stream metadata."""
@@ -173,13 +186,14 @@ def xml_open(path):
         zipped=r.read(2)==b'\x1f\x8b'
     return gzip.open(path,'rb') if zipped else open(path,'rb')
 
-def read_xml_index(path):
+def read_xml_index(path,header_only=False):
     result=[]
     with xml_open(path) as fh:
         context=ET.iterparse(fh,events=('start','end'))
         root=None
         for event,elem in context:
             if root is None and event=='start':root=elem
+            if header_only and event=='start' and elem.tag=='programme' and result:break
             if event=='end' and elem.tag=='channel':
                 id_=elem.get('id','')
                 names=[x.text for x in elem.findall('display-name') if x.text]
@@ -213,13 +227,13 @@ def index_one(source,cache):
 
 def country_sources(row):
     region=row['Region'];code=row['CountryCode']
-    if region=='USA':return US_SOURCES
+    if region=='USA':return US_SOURCES+['US_PW']
     if region=='EUROPE':
         found=list(EU_SOURCES.get(code,['UK1']))
         extra=EXTRA_EU.get(code)
         if extra and extra not in found:found.append(extra)
-        return found
-    if region=='ARABIC':return AR_SOURCES
+        return found+NEW_EU.get(code,[])
+    if region=='ARABIC':return AR_SOURCES+['ARABIC_IIMNM']
     return []
 
 def index_by_name(catalog):
@@ -450,6 +464,78 @@ def add_nfl_fox_local_station_options(catalog, matched_sources, channel_names):
     return added
 
 
+def expanded_name_keys(label):
+    """Formatting aliases only, keeping channel numbers, plus signs and feed words."""
+    result=[]
+    for part in (label or '').split('◉'):
+        part=re.sub(r'^\s*(?:VIP|JOYN|TIVFIY)\s+(?:DE|AT|UK|ES|SE|FR|IT|NL|US|USA)\s*:\s*','',part,flags=re.I)
+        part=re.sub(r'^\s*4K\s*:\s*','',part,flags=re.I)
+        # R/T is a provider encoding postfix only following an explicit quality indicator.
+        part=re.sub(r'\b(4K|HD|FHD|UHD|SD)\s+[RT]\s*$',r'\1',part,flags=re.I)
+        part=part.replace('＋','+').replace('+',' plus ')
+        # Scope number-word aliases to the specific Al Kass network.
+        part=re.sub(r'(?i)\bal\s*kass\s*(one|two|three|four|five|six|seven|eight)\b',
+                    lambda m:'Al Kass '+str(['one','two','three','four','five','six','seven','eight'].index(m[1].lower())+1),part)
+        for name in name_variants(part):
+            # Collapse spacing within alphabetic words, but retain digit boundaries.
+            key=re.sub(r'(?<=[^\W\d_])\s+(?=[^\W\d_])','',name)
+            if len(key)>=4 and key not in result:result.append(key)
+    return result
+
+
+def expanded_catalog_index(catalog):
+    by_key=defaultdict(set);by_base_id=defaultdict(set)
+    for source,entries in catalog.items():
+        for cid,names in entries:
+            candidate=(source,cid)
+            for name in list(names)+[epg_id_as_name(cid)]:
+                for key in expanded_name_keys(name):by_key[key].add(candidate)
+            # iptv-org IDs carry an explicit quality suffix; do not strip regional/language suffixes.
+            base=re.sub(r'@(?:SD|HD|FHD|UHD|4K)$','',cid,flags=re.I)
+            if base!=cid:by_base_id[base.casefold()].add(candidate)
+    return by_key,by_base_id
+
+
+def expanded_candidates(row,expanded):
+    allowed=set(country_sources(row))
+    by_key,by_base_id=expanded
+    eid=(row.get('EPGChannelID') or '').strip().casefold()
+    candidates=set(c for c in by_base_id.get(eid,()) if c[0] in allowed)
+    label=row['ChannelName']
+    # Platform labels may denote exclusive streaming feeds; use regular aliases
+    # for VIP/quality only, not JOYN or Tivify for automatic assignments.
+    if re.match(r'^\s*(?:JOYN|TIVFIY)\b',label,re.I):return sorted(candidates)
+    # Stop at the first distinctive language/name key, not generic translated tags.
+    for key in expanded_name_keys(label):
+        if key in {'news','sport','sports','movie','movies','kids','cinema','drama','comedy','اخبار','الاخبار','رياضة','اطفال','سينما','دراما','كوميديا'}:continue
+        hits={c for c in by_key.get(key,()) if c[0] in allowed}
+        if hits:
+            candidates.update(hits)
+            break
+    return sorted(candidates)
+
+
+def enrich_source_index(source,entries,cache):
+    """Use XML display names, not just the textual IDs advertised by EPGShare."""
+    if source in SPECIAL_URLS:return source,entries,None
+    try:
+        file=fetch_binary(BASE+'epg_ripper_'+source+'.xml.gz',cache/(source+'.xml.gz'))
+        actual=read_xml_index(file,header_only=True)
+        if not actual:raise ValueError('No XMLTV channels in source')
+        old=dict(entries)
+        return source,[(cid,list(dict.fromkeys(list(old.get(cid,[]))+names))) for cid,names in actual],None
+    except Exception as ex:
+        return source,entries,str(ex)
+
+
+def select_expanded_match(row,expanded,idx):
+    candidates=expanded_candidates(row,expanded)
+    # Do not use exact-ID aliases to override a visibly different feed.
+    label_variant=feed_variant(re.sub(r'^[A-Z]{2,5}\s*:\s*','',row['ChannelName'],flags=re.I))
+    candidates=[c for c in candidates if id_feed_variant(c[1])==label_variant]
+    return select_identical_station(row,candidates)
+
+
 def comparable_candidates(row,idx,preferred):
     """Exact metadata candidates only; keep explicit feed variants distinct."""
     candidates=available_guide_candidates(row,idx)
@@ -516,16 +602,36 @@ def download_schedule_source(source,wanted,cache,now):
         return source,{},str(ex)
 
 
-def schedule_preflight(rows,cat,idx,cache,now):
+def schedule_preflight(rows,cat,idx,cache,now,primary_idx=None):
     groups=defaultdict(set);wanted=defaultdict(set);plans=[]
+    expanded=expanded_catalog_index(cat)
+    primary_idx=primary_idx or idx
     for source,entries in cat.items():
         for cid,names in entries:
             for name in names+[cid.rsplit('.',1)[0].replace('.',' ')]:
                 key=family_key(name)
                 if key:groups[key].add((source,cid))
     for row in rows:
-        preferred,reason=safe_match(row,idx)
+        preferred,reason=safe_match(row,primary_idx)
+        # Only recover ordinary unmatched channels; known wrong IDs, event feeds,
+        # and ambiguous regional streams remain blocked.
+        if preferred is None and reason=='NO_SAFE_MATCH':
+            found,method=safe_match(row,idx)
+            if found and method in ('EXACT_ID','EXACT_NAME','US_CALLSIGN'):
+                preferred,reason=found,'RECOVERED_XML_'+method
+            else:
+                found=select_expanded_match(row,expanded,idx)
+                if found:preferred,reason=found,'RECOVERED_FORMAT_ALIAS'
         candidates=comparable_candidates(row,idx,preferred)
+        extra=expanded_candidates(row,expanded)
+        if preferred:
+            base=id_feed_variant(preferred[1])
+            # Additional aliases are available for ordinary fallback but cannot
+            # override a known explicit east/west/plus identity.
+            candidates=list(dict.fromkeys(candidates+[c for c in extra if id_feed_variant(c[1])==base]))
+        else:
+            # Exact metadata evidence for manual regional/mismatched-ID review only.
+            candidates=list(dict.fromkeys(candidates+extra))
         diagnostic=sorted(set(variant_candidates(row,groups))|set(candidates))
         plans.append((preferred,reason,candidates,diagnostic))
         for source,cid in diagnostic:wanted[source].add(cid)
@@ -584,17 +690,26 @@ def main():
             if err:errors.append((src,err));print('  UNAVAILABLE',src,err[:100]);continue
             cat[src]=ids;print('  INDEX',src,len(ids))
     if not cat:raise SystemExit('No public EPG indexes were available; nothing has been fabricated.')
+    primary_idx=index_by_name({s:entries for s,entries in cat.items() if s not in NEW_SOURCES})
+    print('Enriching channel identity with real XMLTV display names...')
+    enriched={}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        for future in concurrent.futures.as_completed([pool.submit(enrich_source_index,s,entries,cache) for s,entries in cat.items()]):
+            source,entries,error=future.result()
+            enriched[source]=entries
+            if error:print('  XML INDEX UNAVAILABLE',source,error[:100])
+    cat=enriched
     idx=index_by_name(cat)
     provider_collisions=provider_id_collisions(rows)
     print(f'Identity audit: {len(provider_collisions)} provider IDs shared by distinct labels (manual review required).')
     report=[]; matched_sources=defaultdict(lambda:defaultdict(set)); counts=Counter(); conflicts=defaultdict(set)
-    plans,review,schedule_failures=schedule_preflight(rows,cat,idx,cache,time.time())
+    plans,review,schedule_failures=schedule_preflight(rows,cat,idx,cache,time.time(),primary_idx)
     evidence_rows=[]; manual_review_plans=[]
     for row,(preferred,reason,candidates,diagnostic) in zip(rows,plans):
         matched=preferred
         comparisons=[];unavailable=[];confidence=0;verdict='NOT_AUTO_ASSIGNED'
         if preferred:
-            matched,verdict,confidence,comparisons,unavailable=review.resolve(preferred,candidates,retain_preferred=may_retain_preferred(row,idx,preferred,reason,candidates))
+            matched,verdict,confidence,comparisons,unavailable=review.resolve(preferred,candidates,retain_preferred=may_retain_preferred(row,primary_idx,preferred,reason,candidates))
             if not matched:reason=verdict
             elif verdict=='SCHEDULE_CONFLICT_RETAINED':reason=verdict
             elif matched!=preferred:reason='CURRENT_SCHEDULE_FALLBACK'

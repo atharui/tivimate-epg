@@ -25,6 +25,8 @@ def feed_variant(value):
 
 def source_family(source):
     if source.endswith('_ORG'):return 'iptv-epg.org'
+    if source.endswith('_PW'):return 'epg.pw'
+    if source=='ARABIC_IIMNM':return 'iptv-org-aggregated'
     if source in ('BEIN_WEB','DE_SKY','DE_MAGENTA'):return 'm3u-edit.com'
     if source=='ARABIC_GUIDE':return 'github-arabic-guide'
     return 'epgshare01.online'
@@ -79,7 +81,8 @@ def upcoming(records,now):
 
 def id_feed_variant(cid):
     # XMLTV IDs often end in country/source suffixes: .pt is Portugal, not Pacific Time.
-    return feed_variant(re.sub(r'\.[a-z]{2}(?:_\w+|\d+)?$', '', cid or '', flags=re.I))
+    stem,sep,variant=(cid or '').partition('@')
+    return feed_variant(re.sub(r'\.[a-z]{2}(?:_\w+|\d+)?$', '', stem, flags=re.I)+(' '+variant if sep else ''))
 
 
 def evidence_at(a,b,offset):

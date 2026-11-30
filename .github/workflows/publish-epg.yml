@@ -60,6 +60,17 @@ jobs:
         run: python epg_quality.py --input generated/Custom_EPG.xml.gz --output generated/Quality_Checked_EPG.xml.gz --report generated/EPG_Quality_Report.json
       - name: Validate checked guide and calculate accurate coverage
         run: python publish_guide.py --candidate generated/Quality_Checked_EPG.xml.gz --destination site
+      - name: Prevent coverage regression on matching-engine changes
+        if: github.event_name == 'push'
+        run: |
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+          status=json.loads(Path('site/status.json').read_text())
+          changes=status.get('coverage_changes')
+          if changes and changes['current']<changes['previous']:
+              raise SystemExit(f"Coverage regression: {changes['previous']} -> {changes['current']}; keeping previous release")
+          PYTHON
       - name: Audit exact published TV Land channel blocks and programmes
         run: python audit_tvland.py site/guide.xml.gz
       - name: Audit current US and UK Comedy Central choices

@@ -9,6 +9,8 @@ The guide is released via **GitHub Releases**, not GitHub Pages. GitHub Actions 
 
 ## Reliability and correctness
 
+Additional source coverage includes the daily Arabic XMLTV feed from iiMNM/arabic-epg, country-specific EPG.PW feeds (DE, FR, GB, RU, US), and additional country files from IPTV-EPG.org. EPGShare channel display names are read from the XMLTV itself in addition to the text index. Existing identity matches have priority; new exact formatting and quality-suffix aliases are used for previously unmatched channels only, with schedule validation and source disagreements still checked. No source is assumed fresh before checking its programmes.
+
 1. The Python builder gathers programme data from external sources and matches channels by ID, bilingual display-name and US affiliate callsign.
 2. The schedule engine loads current listings for candidate feeds, compares title sequences and UTC offsets up to ±24 hours, identifies disagreements and checks alternate sources before publication. Explicit regional variants are diagnostic only, not interchangeable. The evidence score measures agreement among guide sources, not live-stream identity. Sources from the same distributor are not counted as independent evidence. Missing or stale listings are excluded. A schedule starting within 24 hours remains eligible even if no programme is on at the exact build time. Strong existing identity matches are retained when guide publishers disagree, but flagged for review with separate manual alternatives; a known wrong feed is still blocked.
 3. Known provider-ID mistakes are refused. If a single EPG ID points to **different source schedules**, all conflicting mappings are quarantined rather than arbitrarily selecting the first.
