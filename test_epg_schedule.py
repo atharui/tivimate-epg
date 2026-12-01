@@ -88,9 +88,16 @@ class ScheduleChecks(unittest.TestCase):
         self.assertEqual(feed_variant('TV Land +1'),'PLUS_1')
         self.assertNotEqual(builder.normalize('Channel +1'),builder.normalize('Channel 1'))
         self.assertEqual(builder.family_key('ComedyCentral'),builder.family_key('Comedy Central HD Pacific'))
+    def test_recover_explicit_east_only(self):
+        row={'Region':'USA','CountryCode':'US','ChannelName':'USA: SHOWTIME EAST HD','EPGChannelID':''}
+        east=('US2','Showtime.East.us2')
+        idx=builder.index_by_name({'US2':[(east[1],['Showtime East HD']),('Showtime.West.us2',['Showtime West'])]})
+        self.assertEqual(builder.safe_match(row,idx),(east,'EXACT_SHIFTED_FEED'))
+        self.assertEqual(builder.comparable_candidates(row,idx,east),[east])
+        self.assertEqual(builder.safe_match(row,builder.index_by_name({'US2':[('Showtime.West.us2',['Showtime West'])]}))[0],None)
     def test_cross_country_diagnostic_not_auto(self):
-        row={'Region':'USA','CountryCode':'US','ChannelName':'USA: Comedy Central','EPGChannelID':'comedycentral.us'}
-        self.assertIsNone(builder.safe_match(row,builder.index_by_name({'UK1':[('ComedyCentral.uk',['Comedy Central'])]}))[0])
+        row={'Region':'USA','CountryCode':'US','ChannelName':'USA: Discovery','EPGChannelID':'discovery.us'}
+        self.assertIsNone(builder.safe_match(row,builder.index_by_name({'UK1':[('Discovery.uk',['Discovery'])]}))[0])
     def test_parse_timezones(self):
         xml='<tv><programme channel="a" start="20260101120000 +0300" stop="20260101130000 +0300"><title>Friends</title></programme></tv>'
         from epg_quality import timestamp

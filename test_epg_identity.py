@@ -8,6 +8,16 @@ class PlaylistIdentityTests(unittest.TestCase):
     def test_tvland_explicit_east_not_ambiguous(self):
         row={'Region':'USA','ChannelName':'USA: TV LAND EAST','EPGChannelID':''}
         self.assertEqual(feed_variant_risk(row),'TIMESHIFT_FEED_NEEDS_VERIFICATION')
+    def test_country_prefix_and_city_not_timeshift(self):
+        for region,label in [('EUROPE','PT: FOX COMEDY FHD'),('USA','US: NBC 5 (WPTV) West Palm Beach HD'),('EUROPE','TR: CHASSE ET PECHE')]:
+            with self.subTest(label=label):
+                self.assertFalse(feed_variant_risk({'Region':region,'ChannelName':label,'EPGChannelID':''}))
+    def test_sports_event_slots_not_treated_as_regular_channels(self):
+        for label in ('SE: DISCOVERY+ 1 (MATCH TIME ONLY)','USA: EPL PARAMOUNT+ 1'):
+            self.assertEqual(feed_variant_risk({'Region':'USA','ChannelName':label,'EPGChannelID':''}),'EVENT_SCHEDULE_UNVERIFIED')
+    def test_genuine_shift_remains_flagged(self):
+        for label in ('US: SHOWTIME EAST HD','FR: TF1 +1 HEVC','VIP DE: NickComedy Central+1 HD'):
+            self.assertEqual(feed_variant_risk({'Region':'USA','ChannelName':label,'EPGChannelID':''}),'TIMESHIFT_FEED_NEEDS_VERIFICATION')
     def test_all_nfl_team_streams_are_not_normal_affiliates(self):
         row={'Region':'USA','ChannelName':'USA: NFL Teams: CBS Bengals (WKRC) Cincinnati OH','EPGChannelID':''}
         self.assertEqual(feed_variant_risk(row),'NFL_TEAM_EVENT_FEED')

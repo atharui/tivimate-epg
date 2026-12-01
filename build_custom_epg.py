@@ -23,9 +23,9 @@ import sys
 import unicodedata
 import urllib.request
 import xml.etree.ElementTree as ET
-from epg_schedule import ScheduleReview, read_schedules, feed_variant, id_feed_variant
+from epg_schedule import ScheduleReview, read_schedules, id_feed_variant
 from epg_identity import (feed_variant_risk, id_label_mismatch,
-                          provider_id_collisions, reason_for_row)
+                          provider_id_collisions, reason_for_row, explicit_feed_variant)
 
 BASE='https://epgshare01.online/epgshare01/'
 EU_SOURCES={
@@ -375,7 +375,7 @@ def add_tv_land_choices(rows,catalog,matched_sources,channel_names):
         ('US2','TV.Land.HD.us2','TV Land — EASTERN (US2 source)'),
         ('US2','TV.Land.HD.(Pacific).us2','TV Land — PACIFIC (US2 source)')
     ]
-    for source in ('US_ORG',):
+    for source in ('US_ORG','US_PW'):
         for entry_id,_ in catalog.get(source,[]):
             if not re.search(r'tv[. _-]*land',entry_id,re.I):
                 continue
@@ -397,12 +397,39 @@ def add_tv_land_choices(rows,catalog,matched_sources,channel_names):
     return count
 
 
+COMEDY_UK_SOURCES=('UK1','GB_ORG','GB_PW')
+COMEDY_US_SOURCES=('US2','US_ORG','US_PW')
+
+def observed_comedy_row(row):
+    return (row.get('Region')=='USA' and
+            row.get('EPGChannelID','').strip().casefold()=='comedycentral.us' and
+            normalize(row.get('ChannelName',''))=='comedy central')
+
+def comedy_uk_candidates(idx):
+    """Use the last user-observed UK feed provisionally; never substitute US."""
+    hits=set(idx[0].get('comedycentral.uk',()))
+    for name in ('comedy central','comedycentral','uk comedy central','uk comedycentral'):
+        hits.update(idx[1].get(name,()))
+    return sorted((c for c in hits if c[0] in COMEDY_UK_SOURCES and not id_feed_variant(c[1])),
+                  key=lambda c:(COMEDY_UK_SOURCES.index(c[0]),c[1].casefold()!='comedycentral.uk',c[1]))
+
+def exact_shift_candidates(row,idx):
+    variant=explicit_feed_variant(row['ChannelName'])
+    if not variant or variant=='DELAYED':return []
+    allowed=set(country_sources(row))
+    hits={c for name in name_variants(row['ChannelName']) for c in idx[1].get(name,())
+          if c[0] in allowed and id_feed_variant(c[1])==variant}
+    return sorted(hits)
+
 def safe_match(row, idx):
-    """Do not infer a broadcast country from a single observed title."""
-    if (row.get('Region')=='USA' and
-        normalize(row.get('ChannelName',''))=='comedy central'):
-        return None,'COMEDY_CENTRAL_FEED_UNVERIFIED'
+    """Recover exact identified feeds; keep uncertain regional alternatives separate."""
+    if observed_comedy_row(row):
+        hits=comedy_uk_candidates(idx)
+        return (hits[0],'OBSERVED_UK_COMEDY_CENTRAL_FEED') if hits else (None,'UK_COMEDY_CENTRAL_SOURCE_UNAVAILABLE')
     risk=feed_variant_risk(row)
+    if risk=='TIMESHIFT_FEED_NEEDS_VERIFICATION':
+        chosen=select_identical_station(row,exact_shift_candidates(row,idx))
+        if chosen:return chosen,'EXACT_SHIFTED_FEED'
     if risk:return None,risk
     if id_label_mismatch(row) or provider_id_mismatch(row):
         return None,'PROVIDER_ID_WRONG_STATION'
@@ -531,18 +558,20 @@ def enrich_source_index(source,entries,cache):
 def select_expanded_match(row,expanded,idx):
     candidates=expanded_candidates(row,expanded)
     # Do not use exact-ID aliases to override a visibly different feed.
-    label_variant=feed_variant(re.sub(r'^[A-Z]{2,5}\s*:\s*','',row['ChannelName'],flags=re.I))
+    label_variant=explicit_feed_variant(row['ChannelName'])
     candidates=[c for c in candidates if id_feed_variant(c[1])==label_variant]
     return select_identical_station(row,candidates)
 
 
 def comparable_candidates(row,idx,preferred):
     """Exact metadata candidates only; keep explicit feed variants distinct."""
+    if observed_comedy_row(row):return comedy_uk_candidates(idx)
+    if preferred and explicit_feed_variant(row['ChannelName']) and not row.get('EPGChannelID'):
+        return exact_shift_candidates(row,idx)
     candidates=available_guide_candidates(row,idx)
     if preferred and preferred not in candidates:candidates.append(preferred)
     # Remove the country prefix before interpreting ET/PT as regional feed labels.
-    label=re.sub(r'^[A-Z]{2,5}\s*:\s*','',row['ChannelName'],flags=re.I)
-    label_variant=feed_variant(label)
+    label_variant=explicit_feed_variant(row['ChannelName'])
     base_variant=label_variant or (id_feed_variant(preferred[1]) if preferred else '')
     rank={s:i for i,s in enumerate(country_sources(row))}
     eid=(row.get('EPGChannelID') or '').strip().casefold()
@@ -552,7 +581,7 @@ def comparable_candidates(row,idx,preferred):
 
 def may_retain_preferred(row,idx,preferred,reason,candidates):
     """Retain a previously eligible strong identity, not a demonstrable wrong feed."""
-    if preferred not in candidates or reason not in ('EXACT_ID','EXACT_NAME','US_CALLSIGN'):
+    if preferred not in candidates or reason not in ('EXACT_ID','EXACT_NAME','US_CALLSIGN','OBSERVED_UK_COMEDY_CENTRAL_FEED','EXACT_SHIFTED_FEED'):
         return False
     # An exact ID that points elsewhere than the channel's exact name is suspect.
     if reason=='EXACT_ID':
@@ -615,15 +644,15 @@ def schedule_preflight(rows,cat,idx,cache,now,primary_idx=None):
         preferred,reason=safe_match(row,primary_idx)
         # Only recover ordinary unmatched channels; known wrong IDs, event feeds,
         # and ambiguous regional streams remain blocked.
-        if preferred is None and reason=='NO_SAFE_MATCH':
+        if preferred is None and reason in ('NO_SAFE_MATCH','UK_COMEDY_CENTRAL_SOURCE_UNAVAILABLE','TIMESHIFT_FEED_NEEDS_VERIFICATION'):
             found,method=safe_match(row,idx)
-            if found and method in ('EXACT_ID','EXACT_NAME','US_CALLSIGN'):
-                preferred,reason=found,'RECOVERED_XML_'+method
-            else:
+            if found and method in ('EXACT_ID','EXACT_NAME','US_CALLSIGN','OBSERVED_UK_COMEDY_CENTRAL_FEED','EXACT_SHIFTED_FEED'):
+                preferred,reason=found,method if method in ('OBSERVED_UK_COMEDY_CENTRAL_FEED','EXACT_SHIFTED_FEED') else 'RECOVERED_XML_'+method
+            elif reason=='NO_SAFE_MATCH':
                 found=select_expanded_match(row,expanded,idx)
                 if found:preferred,reason=found,'RECOVERED_FORMAT_ALIAS'
         candidates=comparable_candidates(row,idx,preferred)
-        extra=expanded_candidates(row,expanded)
+        extra=[] if observed_comedy_row(row) or (reason=='EXACT_SHIFTED_FEED') else expanded_candidates(row,expanded)
         if preferred:
             base=id_feed_variant(preferred[1])
             # Additional aliases are available for ordinary fallback but cannot
@@ -632,7 +661,10 @@ def schedule_preflight(rows,cat,idx,cache,now,primary_idx=None):
         else:
             # Exact metadata evidence for manual regional/mismatched-ID review only.
             candidates=list(dict.fromkeys(candidates+extra))
-        diagnostic=sorted(set(variant_candidates(row,groups))|set(candidates))
+        diagnostic=sorted(set(variant_candidates(row,groups))|set(candidates)|(
+            {c for sig in callsign(row['ChannelName']) for c in idx[3].get(sig,())
+             if c[0] in country_sources(row) and callsign(c[1]) & callsign(row['ChannelName'])}
+            if reason=='NFL_TEAM_EVENT_FEED' else set()))
         plans.append((preferred,reason,candidates,diagnostic))
         for source,cid in diagnostic:wanted[source].add(cid)
     # Manual TV Land, Comedy Central and local NFL options must have active listings too.
@@ -656,11 +688,11 @@ def add_comedy_choices(rows,cat,matched_sources,channel_names,review):
     if not any(r['Region']=='USA' and normalize(r['ChannelName'])=='comedy central' for r in rows):return 0
     choices=defaultdict(list)
     for source,entries in cat.items():
-        if source not in ('US2','US_ORG','UK1','GB_ORG'):continue
+        if source not in COMEDY_US_SOURCES+COMEDY_UK_SOURCES:continue
         for cid,names in entries:
             if not any(family_key(n)=='comedycentral' for n in names+[cid.rsplit('.',1)[0].replace('.',' ')]):continue
             if not review.usable((source,cid)):continue
-            label=('UK' if source in ('UK1','GB_ORG') else 'US')+' '+(id_feed_variant(cid) or 'UNSPECIFIED')
+            label=('UK' if source in COMEDY_UK_SOURCES else 'US')+' '+(id_feed_variant(cid) or 'UNSPECIFIED')
             choices[label].append((source,cid))
     for label,candidates in sorted(choices.items()):
         source,cid=sorted(candidates,key=lambda x:(x[0] not in ('US2','UK1'),x))[0]
@@ -680,7 +712,7 @@ def main():
     outdir=Path(args.outdir) if Path(args.outdir).is_absolute() else parent/args.outdir
     outdir.mkdir(parents=True,exist_ok=True);cache=outdir/'_source_cache';cache.mkdir(exist_ok=True)
     with open(inpath,encoding='utf-8-sig',newline='') as f:rows=list(csv.DictReader(f))
-    sources=sorted({s for row in rows for s in country_sources(row)} | ({'UK1','GB_ORG'} if any(r['Region']=='USA' and normalize(r['ChannelName'])=='comedy central' for r in rows) else set()))
+    sources=sorted({s for row in rows for s in country_sources(row)} | (set(COMEDY_UK_SOURCES) if any(r['Region']=='USA' and normalize(r['ChannelName'])=='comedy central' for r in rows) else set()))
     print(f'Input: {len(rows):,} channels | {len(sources)} public source feeds')
     print('Fetching channel indexes (does NOT contact your IPTV subscription)...')
     cat={};errors=[]
@@ -732,6 +764,18 @@ def main():
         new['RiskFlags']=';'.join(risk_flags)
         if verdict in ('SCHEDULE_CONFLICT','SCHEDULE_CONFLICT_RETAINED'):
             manual_review_plans.append((new,[c for c in candidates if c!=matched]))
+        elif not matched and reason=='NFL_TEAM_EVENT_FEED':
+            # Full affiliate guide is diagnostic, not an NFL game-only schedule.
+            sigs=callsign(row['ChannelName'])
+            exact={c for sig in sigs for c in idx[3].get(sig,()) if c[0] in country_sources(row) and callsign(c[1]) & sigs}
+            manual_review_plans.append((new,sorted(exact)))
+        elif not matched and reason in ('TIMESHIFT_FEED_NEEDS_VERIFICATION','REGIONAL_PROGRAMME_VARIANT','PROVIDER_ID_WRONG_STATION'):
+            # Exact name only, not the known incorrect provider ID or generic national source.
+            exact={c for n in name_variants(row['ChannelName']) for c in idx[1].get(n,())
+                   if c[0] in country_sources(row)}
+            variant=explicit_feed_variant(row['ChannelName'])
+            exact={c for c in exact if id_feed_variant(c[1])==variant}
+            manual_review_plans.append((new,sorted(exact)))
         candidates=available_guide_candidates(row,idx)
         new['CandidateSourceCount']=str(len({s for s,_ in candidates}))
         new['CandidateGuideCount']=str(len(candidates))
@@ -742,8 +786,8 @@ def main():
         new['SourceGuideID']=matched[1] if matched else ''
         new['FinalEPGID']=output_id(row,preferred or matched) if matched else ''
         new['TiviMateAction']=('Automatic ID match is possible' if row['EPGChannelID'] else 'May require Assign EPG in TiviMate') if matched else 'No verified schedule; manual review needed'
-        if reason=='COMEDY_CENTRAL_FEED_UNVERIFIED':
-            new['TiviMateAction']='One observed programme cannot determine US/UK feed; choose explicit manual guide after observing a sequence'
+        if observed_comedy_row(row):
+            new['TiviMateAction']=('Provisional UK schedule restored under existing ID based on 2026-11-12 live observation; verify current broadcast and select US/UK manual alternative if changed.' if matched else 'No usable UK schedule; choose a separately named manual US/UK guide after checking live broadcast.')
         elif reason=='SCHEDULE_CONFLICT_RETAINED':
             new['TiviMateAction']='Existing strong identity retained; source schedules disagree. Compare manual alternatives before changing assignment.'
         elif reason=='SCHEDULE_CONFLICT':
@@ -795,6 +839,8 @@ def main():
         active_cat={src:[(cid,names) for cid,names in entries if review.usable((src,cid))] for src,entries in cat.items()}
         for row,candidates in manual_review_plans:
             row['ManualReviewIDs']=' | '.join(add_review_choices(candidates,matched_sources,channel_names,review))
+            if row['ManualReviewIDs']:
+                row['TiviMateAction']+='; current separate guide options are published for manual assignment.'
         tv_land_choices=add_tv_land_choices(rows,active_cat,matched_sources,channel_names)
         comedy_options=add_comedy_choices(rows,active_cat,matched_sources,channel_names,review)
         print(f'  TV LAND: generic auto-match disabled, {tv_land_choices} explicitly named verified-source choices for manual comparison')

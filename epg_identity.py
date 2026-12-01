@@ -12,7 +12,7 @@ QUALITY = frozenset({'hd','fhd','sd','uhd','4k','8k','hevc','h265','h264','1080p
 SHIFT_RE = re.compile(r'\b(?:EASTERN|PACIFIC|EAST|WEST|ET|PT|DELAYED)\b|(?:\+\s*[1-9]\b)',re.I)
 REGIONAL_RE = re.compile(r'\b(?:ORF\s*(?:2|II)\s*[BKNOSTVW]|WDR\b.*(?:BIELEFELD|DORTMUND|DUISBURG|DUSSELDORF|DUESSELDORF|ESSEN)|RTL\s+(?:HH\s*SH|REGIONAL\s*NRW))\b',re.I)
 TEAM_FEED_RE = re.compile(r'\bNFL\s+TEAMS?\s*:',re.I)
-EVENT_RE = re.compile(r'\b(?:PPV\s+EVENTS?|EVENT\s*\d+)\b',re.I)
+EVENT_RE = re.compile(r'\b(?:PPV\s+EVENTS?|EVENT\s*\d+|MATCH\s+TIME\s+ONLY|EPL\s+PARAMOUNT\s*\+\s*\d+)\b',re.I)
 TVLAND_RE = re.compile(r'\bTV\s*LAND\b',re.I)
 LOCAL_CALL_RE = re.compile(r'\b[WK][A-Z]{2,4}\b')
 
@@ -73,15 +73,34 @@ def id_label_mismatch(row):
     return False
 
 
+def playlist_feed_label(label):
+    """Remove provider country prefixes before testing timezone/shift suffixes."""
+    return re.sub(r'^\s*(?:(?:VIP|JOYN|TIVFIY)\s+)?[A-Z]{2,5}\s*:\s*','', (label or '').split('◉',1)[0], flags=re.I)
+
+def explicit_feed_variant(label):
+    """Only treat explicit feed suffixes as shifts, not country codes or city names."""
+    label=playlist_feed_label(label)
+    # Remove trailing resolution/codec labels and punctuation.
+    label=re.sub(r'\b(?:HD|FHD|SD|UHD|4K|8K|HEVC|H265|H264|1080P|720P)\b',' ',label,flags=re.I).strip()
+    label=label.rstrip(' )]')
+    shift=re.search(r'(?<!\d)\+\s*([1-9])\s*$',label)
+    # Paramount+, Discovery+, M+ etc are branded service/event slots.
+    if shift and not re.search(r'\b(?:PARAMOUNT|DISCOVERY|M|CANAL)\s*\+\s*\d',label,re.I):
+        return 'PLUS_'+shift.group(1)
+    if re.search(r'\b(?:PACIFIC|WESTERN|WEST|PT)\s*$',label,re.I):return 'WEST'
+    if re.search(r'\b(?:EASTERN|EAST|ET)\s*$',label,re.I):return 'EAST'
+    if re.search(r'\bDELAYED\s*$',label,re.I):return 'DELAYED'
+    return ''
+
 def feed_variant_risk(row):
     """True matching needs a provider-confirmed feed, not just a similar name."""
     label=row.get('ChannelName','')
     if TEAM_FEED_RE.search(label):return 'NFL_TEAM_EVENT_FEED'
     if EVENT_RE.search(label):return 'EVENT_SCHEDULE_UNVERIFIED'
-    if row.get('Region')=='USA' and TVLAND_RE.search(label) and not SHIFT_RE.search(label) and not row.get('EPGChannelID'):
+    if row.get('Region')=='USA' and TVLAND_RE.search(label) and not explicit_feed_variant(label) and not row.get('EPGChannelID'):
         return 'TVLAND_FEED_UNSPECIFIED'
     if REGIONAL_RE.search(label):return 'REGIONAL_PROGRAMME_VARIANT'
-    if SHIFT_RE.search(label) and not row.get('EPGChannelID'):
+    if explicit_feed_variant(label) and not row.get('EPGChannelID'):
         return 'TIMESHIFT_FEED_NEEDS_VERIFICATION'
     return ''
 
