@@ -28,13 +28,26 @@ class TVLandTests(unittest.TestCase):
         sources['US_PW']['465235'].add(TVLAND_EAST_ID)
         names[TVLAND_EAST_ID].append(row['ChannelName'])
         count=add_tv_land_choices([row],{'US_PW':[('465235',[]),('465362',[])],'US2':[(TVLAND_EAST_ID,[])]},sources,names)
-        self.assertEqual(count,2)
+        self.assertEqual(count,1)
         self.assertEqual(sources['US_PW']['465235'],{TVLAND_EAST_ID})
         self.assertNotIn(TVLAND_EAST_ID,sources['US2'])
-        self.assertTrue(any('EASTERN' in name for name in names[TVLAND_EAST_ID]))
-        self.assertNotIn(row['ChannelName'],names['465362'])
+        self.assertEqual(names[TVLAND_EAST_ID],['TV Land EASTERN',row['ChannelName']])
+        self.assertNotIn('465362',names)
+        self.assertNotIn('465362',sources['US_PW'])
+    def test_confirmed_east_only_without_existing_assignment(self):
+        row={'Region':'USA','ChannelName':'USA: TV LAND HD','EPGChannelID':''}
+        matched,names=self.guides()
+        count=add_tv_land_choices([row],{'US2':[(TVLAND_EAST_ID,[]),('TV.Land.HD.(Pacific).us2',[])]},matched,names)
+        self.assertEqual(count,1)
+        self.assertEqual(names[TVLAND_EAST_ID],['TV Land EASTERN',row['ChannelName']])
+        self.assertNotIn('TV.Land.HD.(Pacific).us2',names)
+    def test_confirmed_row_does_not_publish_wrong_feed_if_east_unavailable(self):
+        row={'Region':'USA','ChannelName':'USA: TV LAND HD','EPGChannelID':''}
+        matched,names=self.guides()
+        self.assertEqual(add_tv_land_choices([row],{'US2':[('TV.Land.HD.(Pacific).us2',[])]},matched,names),0)
+        self.assertFalse(names)
     def test_east_and_pacific_choices_never_auto_use_generic_name(self):
-        rows=[{'Region':'USA','ChannelName':'USA: TV LAND HD'}]
+        rows=[{'Region':'USA','ChannelName':'US: TV LAND HD'}]
         catalog={'US2':[('TV.Land.HD.us2',['TV Land HD']),
                         ('TV.Land.HD.(Pacific).us2',['TV Land HD Pacific'])]}
         matched,names=self.guides()
@@ -47,7 +60,7 @@ class TVLandTests(unittest.TestCase):
         self.assertNotIn('USA: TV LAND HD',sum(names.values(), []))
 
     def test_missing_pacific_does_not_make_up_western_guide(self):
-        rows=[{'Region':'USA','ChannelName':'USA: TV LAND HD'}]
+        rows=[{'Region':'USA','ChannelName':'US: TV LAND HD'}]
         matched,names=self.guides()
         count=add_tv_land_choices(rows,{'US2':[('TV.Land.HD.us2',[])]},matched,names)
         self.assertEqual(count,1)

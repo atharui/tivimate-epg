@@ -379,10 +379,12 @@ def add_tv_land_choices(rows,catalog,matched_sources,channel_names):
     US_ORG guide options are included only when their IDs explicitly identify
     an east/west TV Land feed and that source is available.
     """
-    if not any(r.get('Region')=='USA' and
-               re.search(r'\bTV\s+LAND\b',r.get('ChannelName',''),re.I)
-               for r in rows):
-        return 0
+    tvland_rows=[r for r in rows if r.get('Region')=='USA' and
+                 re.search(r'\bTV\s+LAND\b',r.get('ChannelName',''),re.I)]
+    if not tvland_rows:return 0
+    # The user's only TV Land stream is Eastern. Do not publish an incorrect
+    # Pacific option for it. If other TV Land streams are present, keep both.
+    east_only=all(observed_tvland_row(r) for r in tvland_rows)
     choices=[
         ('US2','TV.Land.HD.us2','TV Land — EASTERN (US2 source)'),
         ('US2','TV.Land.HD.(Pacific).us2','TV Land — PACIFIC (US2 source)'),
@@ -401,18 +403,27 @@ def add_tv_land_choices(rows,catalog,matched_sources,channel_names):
     # The canonical Eastern ID may be populated by the explicitly confirmed
     # row using a fallback source. Do not attach a second source to that ID.
     if any(TVLAND_EAST_ID in ids for group in matched_sources.values() for ids in group.values()):
-        label='TV Land — EASTERN (confirmed)'
-        if label not in channel_names[TVLAND_EAST_ID]:channel_names[TVLAND_EAST_ID].append(label)
+        label='TV Land EASTERN'
+        # Some IPTV players display only the first XMLTV display-name.
+        aliases=channel_names[TVLAND_EAST_ID]
+        channel_names[TVLAND_EAST_ID]=[label]+[name for name in aliases if name!=label]
         seen_feeds.add('EASTERN');count=1
     for source,entry_id,label in choices:
         if not any(x==entry_id for x,_ in catalog.get(source,[])):
             continue
         feed='PACIFIC' if 'PACIFIC' in label else 'EASTERN'
-        if feed in seen_feeds:continue
+        if feed in seen_feeds or (east_only and feed=='PACIFIC'):continue
         seen_feeds.add(feed)
-        matched_sources[source][entry_id].add(entry_id)
-        if label not in channel_names[entry_id]:
-            channel_names[entry_id].append(label)
+        target_id=TVLAND_EAST_ID if east_only and feed=='EASTERN' else entry_id
+        matched_sources[source][entry_id].add(target_id)
+        if east_only and feed=='EASTERN':
+            aliases=channel_names[target_id]
+            channel_names[target_id]=['TV Land EASTERN']+[n for n in aliases if n!='TV Land EASTERN']
+            for row in tvland_rows:
+                if row['ChannelName'] not in channel_names[target_id]:
+                    channel_names[target_id].append(row['ChannelName'])
+        elif label not in channel_names[target_id]:
+            channel_names[target_id].append(label)
         count+=1
     return count
 

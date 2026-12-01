@@ -10,7 +10,7 @@ class GuideSafety(unittest.TestCase):
         self.assertIsNone(matched)
         self.assertEqual(reason,'TVLAND_FEED_UNSPECIFIED')
     def test_can_offer_all_verified_tvland_variants_without_auto_assign(self):
-        rows=[{'ChannelName':'USA: TV LAND HD','Region':'USA','CountryCode':'US','EPGChannelID':''}]
+        rows=[{'ChannelName':'US: TV LAND HD','Region':'USA','CountryCode':'US','EPGChannelID':''}]
         cat={'US2':[('TV.Land.HD.us2',[]),('TV.Land.HD.(Pacific).us2',[])]}
         src=defaultdict(lambda:defaultdict(set));names=defaultdict(list)
         count=b.add_tv_land_choices(rows,cat,src,names)
