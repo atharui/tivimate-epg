@@ -4,8 +4,8 @@ from collections import defaultdict
 import build_custom_epg as b
 
 class GuideSafety(unittest.TestCase):
-    def test_generic_tvland_is_ambiguous_east_vs_pacific(self):
-        row={'Region':'USA','CountryCode':'US','ChannelName':'USA: TV LAND HD','EPGChannelID':''}
+    def test_unobserved_generic_tvland_is_ambiguous_east_vs_pacific(self):
+        row={'Region':'USA','CountryCode':'US','ChannelName':'US: TV LAND HD','EPGChannelID':''}
         matched,reason=b.safe_match(row,b.index_by_name({'US2':[('TV.Land.HD.us2',['TV Land HD']),('TV.Land.HD.(Pacific).us2',['TV Land HD (Pacific)'])]}))
         self.assertIsNone(matched)
         self.assertEqual(reason,'TVLAND_FEED_UNSPECIFIED')

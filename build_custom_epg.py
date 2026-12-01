@@ -310,6 +310,7 @@ def pick_match(row,idx):
     return None,'NO_SAFE_MATCH'
 
 def output_id(row,matched):
+    if observed_tvland_row(row):return TVLAND_EAST_ID
     return row['EPGChannelID'].strip() or matched[1]
 
 def write_csv(path,rows,fields):
@@ -360,10 +361,21 @@ def quarantine_ambiguous_ids(matched_sources,report):
     return conflicted
 
 
-def add_tv_land_choices(rows,catalog,matched_sources,channel_names):
-    """Do not guess east/west from a generic TV Land playlist name.
+TVLAND_EAST_ID='TV.Land.HD.us2'
+TVLAND_EAST_SOURCES=(('US2',TVLAND_EAST_ID),('US_PW','465235'))
 
-    Both variants are independent, explicitly named manual EPG choices. Extra
+def observed_tvland_row(row):
+    # User confirmed this exact playlist channel carries Eastern on 2026-12-01.
+    return (row.get('Region')=='USA' and not (row.get('EPGChannelID') or '').strip()
+            and ' '.join(row.get('ChannelName','').upper().split())=='USA: TV LAND HD')
+
+def tvland_east_candidates(idx):
+    return [item for item in TVLAND_EAST_SOURCES if item in idx[0].get(item[1].lower(),())]
+
+def add_tv_land_choices(rows,catalog,matched_sources,channel_names):
+    """Keep Eastern and Pacific separate; reuse the confirmed auto-linked Eastern feed.
+
+    Both variants are independent, explicitly named EPG choices. Extra
     US_ORG guide options are included only when their IDs explicitly identify
     an east/west TV Land feed and that source is available.
     """
@@ -373,7 +385,9 @@ def add_tv_land_choices(rows,catalog,matched_sources,channel_names):
         return 0
     choices=[
         ('US2','TV.Land.HD.us2','TV Land — EASTERN (US2 source)'),
-        ('US2','TV.Land.HD.(Pacific).us2','TV Land — PACIFIC (US2 source)')
+        ('US2','TV.Land.HD.(Pacific).us2','TV Land — PACIFIC (US2 source)'),
+        ('US_PW','465235','TV Land — EASTERN (US_PW source)'),
+        ('US_PW','465362','TV Land — PACIFIC (US_PW source)')
     ]
     for source in ('US_ORG','US_PW'):
         for entry_id,_ in catalog.get(source,[]):
@@ -384,6 +398,12 @@ def add_tv_land_choices(rows,catalog,matched_sources,channel_names):
             elif re.search(r'west|pacific',entry_id,re.I):
                 choices.append((source,entry_id,'TV Land — PACIFIC ('+source+' source)'))
     count=0;seen_feeds=set()
+    # The canonical Eastern ID may be populated by the explicitly confirmed
+    # row using a fallback source. Do not attach a second source to that ID.
+    if any(TVLAND_EAST_ID in ids for group in matched_sources.values() for ids in group.values()):
+        label='TV Land — EASTERN (confirmed)'
+        if label not in channel_names[TVLAND_EAST_ID]:channel_names[TVLAND_EAST_ID].append(label)
+        seen_feeds.add('EASTERN');count=1
     for source,entry_id,label in choices:
         if not any(x==entry_id for x,_ in catalog.get(source,[])):
             continue
@@ -423,6 +443,9 @@ def exact_shift_candidates(row,idx):
 
 def safe_match(row, idx):
     """Recover exact identified feeds; keep uncertain regional alternatives separate."""
+    if observed_tvland_row(row):
+        hits=tvland_east_candidates(idx)
+        return (hits[0],'OBSERVED_TVLAND_EAST_FEED') if hits else (None,'TVLAND_EAST_SOURCE_UNAVAILABLE')
     if observed_comedy_row(row):
         hits=comedy_uk_candidates(idx)
         return (hits[0],'OBSERVED_UK_COMEDY_CENTRAL_FEED') if hits else (None,'UK_COMEDY_CENTRAL_SOURCE_UNAVAILABLE')
@@ -565,6 +588,7 @@ def select_expanded_match(row,expanded,idx):
 
 def comparable_candidates(row,idx,preferred):
     """Exact metadata candidates only; keep explicit feed variants distinct."""
+    if observed_tvland_row(row):return tvland_east_candidates(idx)
     if observed_comedy_row(row):return comedy_uk_candidates(idx)
     if preferred and explicit_feed_variant(row['ChannelName']) and not row.get('EPGChannelID'):
         return exact_shift_candidates(row,idx)
@@ -581,7 +605,7 @@ def comparable_candidates(row,idx,preferred):
 
 def may_retain_preferred(row,idx,preferred,reason,candidates):
     """Retain a previously eligible strong identity, not a demonstrable wrong feed."""
-    if preferred not in candidates or reason not in ('EXACT_ID','EXACT_NAME','US_CALLSIGN','OBSERVED_UK_COMEDY_CENTRAL_FEED','EXACT_SHIFTED_FEED'):
+    if preferred not in candidates or reason not in ('EXACT_ID','EXACT_NAME','US_CALLSIGN','OBSERVED_UK_COMEDY_CENTRAL_FEED','OBSERVED_TVLAND_EAST_FEED','EXACT_SHIFTED_FEED'):
         return False
     # An exact ID that points elsewhere than the channel's exact name is suspect.
     if reason=='EXACT_ID':
@@ -644,15 +668,15 @@ def schedule_preflight(rows,cat,idx,cache,now,primary_idx=None):
         preferred,reason=safe_match(row,primary_idx)
         # Only recover ordinary unmatched channels; known wrong IDs, event feeds,
         # and ambiguous regional streams remain blocked.
-        if preferred is None and reason in ('NO_SAFE_MATCH','UK_COMEDY_CENTRAL_SOURCE_UNAVAILABLE','TIMESHIFT_FEED_NEEDS_VERIFICATION'):
+        if preferred is None and reason in ('NO_SAFE_MATCH','UK_COMEDY_CENTRAL_SOURCE_UNAVAILABLE','TVLAND_EAST_SOURCE_UNAVAILABLE','TIMESHIFT_FEED_NEEDS_VERIFICATION'):
             found,method=safe_match(row,idx)
-            if found and method in ('EXACT_ID','EXACT_NAME','US_CALLSIGN','OBSERVED_UK_COMEDY_CENTRAL_FEED','EXACT_SHIFTED_FEED'):
-                preferred,reason=found,method if method in ('OBSERVED_UK_COMEDY_CENTRAL_FEED','EXACT_SHIFTED_FEED') else 'RECOVERED_XML_'+method
+            if found and method in ('EXACT_ID','EXACT_NAME','US_CALLSIGN','OBSERVED_UK_COMEDY_CENTRAL_FEED','OBSERVED_TVLAND_EAST_FEED','EXACT_SHIFTED_FEED'):
+                preferred,reason=found,method if method in ('OBSERVED_UK_COMEDY_CENTRAL_FEED','OBSERVED_TVLAND_EAST_FEED','EXACT_SHIFTED_FEED') else 'RECOVERED_XML_'+method
             elif reason=='NO_SAFE_MATCH':
                 found=select_expanded_match(row,expanded,idx)
                 if found:preferred,reason=found,'RECOVERED_FORMAT_ALIAS'
         candidates=comparable_candidates(row,idx,preferred)
-        extra=[] if observed_comedy_row(row) or (reason=='EXACT_SHIFTED_FEED') else expanded_candidates(row,expanded)
+        extra=[] if observed_tvland_row(row) or observed_comedy_row(row) or (reason=='EXACT_SHIFTED_FEED') else expanded_candidates(row,expanded)
         if preferred:
             base=id_feed_variant(preferred[1])
             # Additional aliases are available for ordinary fallback but cannot
@@ -670,7 +694,7 @@ def schedule_preflight(rows,cat,idx,cache,now,primary_idx=None):
     # Manual TV Land, Comedy Central and local NFL options must have active listings too.
     for source,entries in cat.items():
         for cid,names in entries:
-            if re.search(r'tv[. _-]*land|comedy[. _-]*central|^(KTXL|WBFF|WTTG)-DT',cid,re.I):
+            if (source=='US_PW' and cid in ('465235','465362')) or re.search(r'tv[. _-]*land|comedy[. _-]*central|^(KTXL|WBFF|WTTG)-DT',cid,re.I):
                 wanted[source].add(cid)
     schedules={};failures=[]
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
@@ -761,6 +785,7 @@ def main():
                               'same_feed_comparisons':comparisons,'diagnostic_variants':other,
                               'unavailable_candidates':[c for c in diagnostic if not review.usable(c)]})
         risk_flags=reason_for_row(row,provider_collisions)
+        if observed_tvland_row(row):risk_flags=[f for f in risk_flags if f!='TVLAND_FEED_UNSPECIFIED']
         new['RiskFlags']=';'.join(risk_flags)
         if verdict in ('SCHEDULE_CONFLICT','SCHEDULE_CONFLICT_RETAINED'):
             manual_review_plans.append((new,[c for c in candidates if c!=matched]))
@@ -786,7 +811,9 @@ def main():
         new['SourceGuideID']=matched[1] if matched else ''
         new['FinalEPGID']=output_id(row,preferred or matched) if matched else ''
         new['TiviMateAction']=('Automatic ID match is possible' if row['EPGChannelID'] else 'May require Assign EPG in TiviMate') if matched else 'No verified schedule; manual review needed'
-        if observed_comedy_row(row):
+        if observed_tvland_row(row):
+            new['TiviMateAction']=('Eastern feed confirmed by user on 2026-12-01; assign TV Land Eastern in TiviMate once if needed, since playlist has no tvg-id.' if matched else 'Eastern feed confirmed; no usable Eastern listing. Never assign Pacific automatically.')
+        elif observed_comedy_row(row):
             new['TiviMateAction']=('Provisional UK schedule restored under existing ID based on 2026-11-12 live observation; verify current broadcast and select US/UK manual alternative if changed.' if matched else 'No usable UK schedule; choose a separately named manual US/UK guide after checking live broadcast.')
         elif reason=='SCHEDULE_CONFLICT_RETAINED':
             new['TiviMateAction']='Existing strong identity retained; source schedules disagree. Compare manual alternatives before changing assignment.'
@@ -843,7 +870,7 @@ def main():
                 row['TiviMateAction']+='; current separate guide options are published for manual assignment.'
         tv_land_choices=add_tv_land_choices(rows,active_cat,matched_sources,channel_names)
         comedy_options=add_comedy_choices(rows,active_cat,matched_sources,channel_names,review)
-        print(f'  TV LAND: generic auto-match disabled, {tv_land_choices} explicitly named verified-source choices for manual comparison')
+        print(f'  TV LAND: confirmed Eastern pairing, {tv_land_choices} explicitly named verified-source choices')
         nfl_options=add_nfl_fox_local_station_options(active_cat,matched_sources,channel_names)
         print(f'  NFL FOX: quarantined unverified Rams/Redskins team stream EPG; {nfl_options} separate full-station guides offered for manual verification')
         for id_,names in channel_names.items():
