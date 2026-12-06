@@ -64,8 +64,7 @@ class ScheduleChecks(unittest.TestCase):
         row={'Region':'USA','CountryCode':'US','ChannelName':'USA: CNN','EPGChannelID':'ABC.us'}
         idx=builder.index_by_name({'US2':[('ABC.us',['ABC']),('CNN.us',['CNN'])]})
         preferred,reason=builder.safe_match(row,idx)
-        self.assertEqual(reason,'EXACT_ID')
-        self.assertFalse(builder.may_retain_preferred(row,idx,preferred,reason,builder.comparable_candidates(row,idx,preferred)))
+        self.assertEqual((preferred,reason),(None,'PROVIDER_ID_WRONG_STATION'))
     def test_manual_choices_are_separate_and_deduplicated(self):
         from collections import defaultdict
         a,b=('US2','one'),('US_ORG','two')
@@ -80,6 +79,18 @@ class ScheduleChecks(unittest.TestCase):
         a,b,c=('US2','one'),('US_LOCALS1','two'),('US_ORG','three')
         r=ScheduleReview({x:schedule() for x in (a,b,c)},3600)
         self.assertEqual(r.resolve(a,[a,b])[2],65)
+        self.assertEqual(r.resolve(a,[a,b,c])[2],80)
+    def test_three_distributors_require_pairwise_long_agreement(self):
+        a,b,c=('US2','one'),('US_ORG','two'),('US_PW','three')
+        r=ScheduleReview({x:schedule() for x in (a,b,c)},3600)
+        result=r.resolve(a,[a,b,c])
+        self.assertEqual(result[1:3],('THREE_DISTRIBUTOR_AGREEMENT',90))
+        self.assertEqual(result[3][-1]['relation'],'PAIRWISE_LONG_AGREEMENT')
+        short=ScheduleReview({x:schedule()[:15] for x in (a,b,c)},3600)
+        self.assertEqual(short.resolve(a,[a,b,c])[2],80)
+    def test_same_distributor_cannot_make_three(self):
+        a,b,c=('US2','one'),('AMCCHANNELS1','two'),('US_PW','three')
+        r=ScheduleReview({x:schedule() for x in (a,b,c)},3600)
         self.assertEqual(r.resolve(a,[a,b,c])[2],80)
     def test_conflicting_intervals_excluded(self):
         self.assertEqual(prepare([(0,10,'a'),(5,15,'b'),(15,20,'c')]),((15,20,'c'),))

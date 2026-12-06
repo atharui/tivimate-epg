@@ -1,6 +1,7 @@
 """Cross-source schedule evidence. UTC offsets are diagnostic, never applied."""
 from collections import Counter, defaultdict
 from functools import lru_cache
+from itertools import combinations
 from pathlib import Path
 import gzip
 import re
@@ -105,6 +106,11 @@ def evidence_at(a,b,offset):
 def strong(e):
     return e['overlap_hours']>=12 and e['agreement']>=.85 and e['aligned_starts']>=5 and e['distinct_titles']>=3
 
+def long_agreement(result):
+    e=result['zero']
+    return (result['relation']=='AGREES' and e['overlap_hours']>=24
+            and e['agreement']>=.9 and e['aligned_starts']>=10)
+
 def compare(a,b):
     """Find offsets up to 24h using hourly probes and shared-title start differences."""
     zero=evidence_at(a,b,0)
@@ -135,6 +141,16 @@ class ScheduleReview:
         if key not in self.pairs:
             self.pairs[key]=compare(self.schedules[a],self.schedules[b])
         return self.pairs[key]
+    def corroborating_triple(self,anchor,partners):
+        # Three distinct distributors must agree pairwise, not merely with a
+        # common anchor. Different websites may still share upstream data.
+        partners=[c for c in partners if source_family(c[0])!=source_family(anchor[0])
+                  and long_agreement(self.pair(anchor,c))]
+        for b,c in combinations(partners,2):
+            if source_family(b[0])!=source_family(c[0]) and long_agreement(self.pair(b,c)):
+                return (anchor,b,c)
+        return ()
+
     def resolve(self,preferred,candidates,*,retain_preferred=False):
         """Candidates must already denote the same explicit feed identity."""
         candidates=list(dict.fromkeys(candidates))
@@ -158,7 +174,11 @@ class ScheduleReview:
                 return chosen,'SCHEDULE_CONFLICT_RETAINED',35,comparisons,unavailable
             return None,'SCHEDULE_CONFLICT',20,comparisons,unavailable
         independent=supported-{source_family(chosen[0])}
-        confidence=80 if independent else 65 if supported else 45
-        status='CORROBORATED' if independent else 'SAME_FAMILY_AGREEMENT' if supported else 'UNCONFIRMED_SINGLE_OR_SPARSE_SOURCE'
+        triple=self.corroborating_triple(chosen,available) if len(independent)>=2 else ()
+        confidence=90 if triple else 80 if independent else 65 if supported else 45
+        status='THREE_DISTRIBUTOR_AGREEMENT' if triple else 'CORROBORATED' if independent else 'SAME_FAMILY_AGREEMENT' if supported else 'UNCONFIRMED_SINGLE_OR_SPARSE_SOURCE'
+        if triple:
+            comparisons.append({'corroborating_triple':triple,'relation':'PAIRWISE_LONG_AGREEMENT',
+                                'third_pair':self.pair(triple[1],triple[2])})
         if chosen!=preferred:status='FALLBACK_'+status
         return chosen,status,confidence,comparisons,unavailable

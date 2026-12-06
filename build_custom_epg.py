@@ -39,6 +39,8 @@ EU_SOURCES={
 }
 AR_SOURCES=['AE1','BEIN1','ALJAZEERA1','SA2','SA1','EG1','BEIN_WEB','AE_ORG','EG_ORG','LB_ORG','ARABIC_GUIDE']
 US_SOURCES=['US2','US_LOCALS1','US_SPORTS1','PEACOCK1','US_ORG','PLEX1','RAKUTEN1','DISTROTV1']
+# Published on the EPGShare index; supplemental, not independent corroboration.
+US_SUPPLEMENTAL=['AMCCHANNELS1','FANDUEL1']
 # Extra source lists are only requested if categories in user's CSV need them.
 SPECIAL_URLS={'RU_ORG':'https://iptv-epg.org/files/epg-ru.xml.gz',
               'ME_ORG':'https://iptv-epg.org/files/epg-me.xml.gz',
@@ -82,7 +84,7 @@ for code in ('CH','DK','FI','HU','NO','HR','MK'):
 for code in ('DE','FR','GB','RU','US'):
     SPECIAL_URLS[code+'_PW']='https://epg.pw/xmltv/epg_'+code+'.xml.gz'
 SPECIAL_URLS['ARABIC_IIMNM']='https://raw.githubusercontent.com/iimnm/arabic-epg/output/guide.xml.gz'
-NEW_SOURCES={s for values in NEW_EU.values() for s in values}|{'US_PW','ARABIC_IIMNM'}
+NEW_SOURCES={s for values in NEW_EU.values() for s in values}|{'US_PW','ARABIC_IIMNM'}|set(US_SUPPLEMENTAL)
 HTTP_HEADERS={'User-Agent':'Mozilla/5.0 (compatible; LocalTVGuideBuilder/2.0)', 'Accept':'*/*'}
 REMOVE_TOKENS={'hd','fhd','uhd','4k','8k','sd','hevc','h265','h264','3840','1080','720','50fps','60fps',
                'iptv','live','tv','channel','stream','en','vip','ultra','raw'}
@@ -227,7 +229,7 @@ def index_one(source,cache):
 
 def country_sources(row):
     region=row['Region'];code=row['CountryCode']
-    if region=='USA':return US_SOURCES+['US_PW']
+    if region=='USA':return US_SOURCES+['US_PW']+US_SUPPLEMENTAL
     if region=='EUROPE':
         found=list(EU_SOURCES.get(code,['UK1']))
         extra=EXTRA_EU.get(code)
@@ -269,13 +271,16 @@ def pick_match(row,idx):
     allowed=set(country_sources(row))
     eid=(row['EPGChannelID'] or '').strip().lower()
     if eid:
-        same=[c for c in exact.get(eid,[]) if c[0] in allowed]
+        requested_variant=explicit_feed_variant(row['ChannelName'])
+        same=[c for c in exact.get(eid,[]) if c[0] in allowed and
+              (not requested_variant or id_feed_variant(c[1])==requested_variant)]
         if same:
             chosen=select_identical_station(row,same)
             if chosen:return chosen, 'EXACT_ID'
     variants=name_variants(row['ChannelName'])
     for n in variants:
-        same=[c for c in by_norm.get(n,[]) if c[0] in allowed]
+        same=[c for c in by_norm.get(n,[]) if c[0] in allowed and
+              (not explicit_feed_variant(row['ChannelName']) or id_feed_variant(c[1])==explicit_feed_variant(row['ChannelName']))]
         if same:
             chosen=select_identical_station(row,same)
             if chosen:return chosen, 'EXACT_NAME'
@@ -286,7 +291,7 @@ def pick_match(row,idx):
             matches=set()
             for sig in signatures:
                 matches.update(c for c in by_call.get(sig,[]) if c[0] in allowed)
-            chosen=select_identical_station(row,matches)
+            chosen=select_identical_station(row,[c for c in matches if not explicit_feed_variant(row['ChannelName']) or id_feed_variant(c[1])==explicit_feed_variant(row['ChannelName'])])
             if chosen and callsign(chosen[1]) & signatures:
                 return chosen,'US_CALLSIGN'
     if not variants:return None,'NO_SAFE_MATCH'
@@ -294,7 +299,8 @@ def pick_match(row,idx):
         if len(n)<4:continue
         tokens=n.split()
         if not tokens or (len(tokens)==1 and tokens[0] in IGNORE_FUZZY):continue
-        choices=[c for c in by_first.get(tokens[0],[]) if c[0] in allowed]
+        choices=[c for c in by_first.get(tokens[0],[]) if c[0] in allowed and
+                 (not explicit_feed_variant(row['ChannelName']) or id_feed_variant(c[1])==explicit_feed_variant(row['ChannelName']))]
         if not choices or len(choices)>100:continue
         scores=[]
         for source,cid in choices:
@@ -452,6 +458,25 @@ def exact_shift_candidates(row,idx):
           if c[0] in allowed and id_feed_variant(c[1])==variant}
     return sorted(hits)
 
+def catalog_id_conflict(row,idx):
+    """Block a provider ID if one source explicitly identifies two distinct stations."""
+    eid=(row.get('EPGChannelID') or '').strip().casefold()
+    if not eid:return False
+    allowed=set(country_sources(row))
+    identified={c for c in idx[0].get(eid,[]) if c[0] in allowed}
+    named={c for n in name_variants(row['ChannelName'])
+           for c in idx[1].get(n,[]) if c[0] in allowed}
+    if not identified or not named or identified & named:return False
+    # Same-source distinct named stations are stronger evidence than a
+    # cross-source alias absence. Numeric IDs do not provide readable identity.
+    for a in identified:
+        if not re.search(r'[A-Za-z]{3}',a[1].split('.')[0]):continue
+        for b in named:
+            if a[0]==b[0] and normalize(epg_id_as_name(a[1]))!=normalize(epg_id_as_name(b[1])):
+                return True
+    return False
+
+
 def safe_match(row, idx):
     """Recover exact identified feeds; keep uncertain regional alternatives separate."""
     if observed_tvland_row(row):
@@ -465,7 +490,11 @@ def safe_match(row, idx):
         chosen=select_identical_station(row,exact_shift_candidates(row,idx))
         if chosen:return chosen,'EXACT_SHIFTED_FEED'
     if risk:return None,risk
-    if id_label_mismatch(row) or provider_id_mismatch(row):
+    label_variant=explicit_feed_variant(row['ChannelName'])
+    provider_variant=id_feed_variant(row.get('EPGChannelID',''))
+    if label_variant and provider_variant and label_variant!=provider_variant:
+        return None,'PROVIDER_ID_WRONG_STATION'
+    if id_label_mismatch(row) or provider_id_mismatch(row) or catalog_id_conflict(row,idx):
         return None,'PROVIDER_ID_WRONG_STATION'
     return pick_match(row,idx)
 
@@ -677,6 +706,8 @@ def schedule_preflight(rows,cat,idx,cache,now,primary_idx=None):
                 if key:groups[key].add((source,cid))
     for row in rows:
         preferred,reason=safe_match(row,primary_idx)
+        if preferred and not (observed_tvland_row(row) or observed_comedy_row(row)) and catalog_id_conflict(row,idx):
+            preferred,reason=None,'PROVIDER_ID_WRONG_STATION'
         # Only recover ordinary unmatched channels; known wrong IDs, event feeds,
         # and ambiguous regional streams remain blocked.
         if preferred is None and reason in ('NO_SAFE_MATCH','UK_COMEDY_CENTRAL_SOURCE_UNAVAILABLE','TVLAND_EAST_SOURCE_UNAVAILABLE','TIMESHIFT_FEED_NEEDS_VERIFICATION'):
@@ -777,6 +808,8 @@ def main():
         comparisons=[];unavailable=[];confidence=0;verdict='NOT_AUTO_ASSIGNED'
         if preferred:
             matched,verdict,confidence,comparisons,unavailable=review.resolve(preferred,candidates,retain_preferred=may_retain_preferred(row,primary_idx,preferred,reason,candidates))
+            if matched and reason=='HIGH_CONFIDENCE_NAME' and confidence<80:
+                matched=None;verdict='FUZZY_NAME_UNCORROBORATED';confidence=0
             if not matched:reason=verdict
             elif verdict=='SCHEDULE_CONFLICT_RETAINED':reason=verdict
             elif matched!=preferred:reason='CURRENT_SCHEDULE_FALLBACK'
@@ -798,7 +831,7 @@ def main():
         risk_flags=reason_for_row(row,provider_collisions)
         if observed_tvland_row(row):risk_flags=[f for f in risk_flags if f!='TVLAND_FEED_UNSPECIFIED']
         new['RiskFlags']=';'.join(risk_flags)
-        if verdict in ('SCHEDULE_CONFLICT','SCHEDULE_CONFLICT_RETAINED'):
+        if verdict in ('SCHEDULE_CONFLICT','SCHEDULE_CONFLICT_RETAINED','FUZZY_NAME_UNCORROBORATED'):
             manual_review_plans.append((new,[c for c in candidates if c!=matched]))
         elif not matched and reason=='NFL_TEAM_EVENT_FEED':
             # Full affiliate guide is diagnostic, not an NFL game-only schedule.

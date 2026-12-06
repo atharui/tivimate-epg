@@ -35,6 +35,10 @@ class PublicationTests(unittest.TestCase):
    self.assertEqual(rows[0]['ManualReviewIDs'],'')
    with (base/'EPG_Coverage_Changes.csv').open(encoding='utf-8-sig') as f:changes=list(csv.DictReader(f))
    self.assertEqual({r['Change'] for r in changes},{'RESTORED_OR_ADDED','LOST'})
+ def test_horizon_counts_union_and_gaps(self):
+  h,g=pg.horizon_metrics([(-3600,3600),(1800,7200),(10800,14400)],0,18000)
+  self.assertEqual((h,g),(3,1))
+  self.assertEqual(pg.horizon_metrics([],0,72*3600),(0,72))
  def test_orphan_programme_rejected(self):
   with tempfile.TemporaryDirectory() as d:
    p=Path(d)

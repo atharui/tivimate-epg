@@ -14,6 +14,14 @@ class StrictMappingTests(unittest.TestCase):
     def test_us_callsign_collision_rejected_even_single_candidate(self):
         row={'Region':'USA','CountryCode':'US','ChannelName':'US: ABC (KABC)','EPGChannelID':'WABC.us'}
         self.assertIsNone(guide.select_identical_station(row,[('US_LOCALS1','WABC.us')]))
+    def test_wrong_explicit_feed_id_rejected(self):
+        row={'Region':'USA','CountryCode':'US','ChannelName':'USA: HBO East HD','EPGChannelID':'HBO.West.us2'}
+        idx=guide.index_by_name({'US2':[('HBO.West.us2',['HBO West']),('HBO.East.us2',['HBO East'])]})
+        self.assertEqual(guide.safe_match(row,idx),(None,'PROVIDER_ID_WRONG_STATION'))
+    def test_new_american_sources_are_supplemental(self):
+        row={'Region':'USA','CountryCode':'US','ChannelName':'AMC','EPGChannelID':''}
+        self.assertIn('AMCCHANNELS1',guide.country_sources(row))
+        self.assertIn('FANDUEL1',guide.NEW_SOURCES)
     def test_conflicting_source_target_id_quarantined(self):
         grouped=defaultdict(lambda:defaultdict(set))
         grouped['US2']['KABC.us'].add('shared')
